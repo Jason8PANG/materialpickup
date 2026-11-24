@@ -23,6 +23,13 @@ curl -s -X POST http://<base_url>/api/external/minpack-request \
 
 要点：**只有 3 个字段必懂**——`X-API-Key`、`X-Site-Ref`、`items[]`；其余全有默认值。**无幂等键，禁止盲目重试**（见 §5）。
 
+拿到 `id` 后，用 `GET /api/external/minpack-request/<id>`（同样的 `X-API-Key` + `X-Site-Ref`）轮询状态直到 `status=completed`，详见 §4。
+
+```bash
+curl -s "http://<base_url>/api/external/minpack-request/3833" \
+  -H "X-API-Key: NAI-WIPTRACK-2026" -H "X-Site-Ref: 310"
+```
+
 ## 1. 业务流程与状态
 
 ```mermaid
@@ -137,13 +144,116 @@ curl -s -w "\nHTTP=%{http_code} TIME=%{time_total}\n" \
 
 ## 4. 查询与跟踪
 
-**事实：当前没有对外查询接口。** `external.py` 全量路由（151~1339 行）中无申请单查询；唯一能读单的是 `GET /api/requests/<id>`，它强制校验登录 session（源：app/routes/request_bp.py:280-284，未登录返回 401 `未登录`）。`GET /api/requests/check-duplicate-part` 同样需要 session（源：request_bp.py:637-642）。
+`GET /api/external/minpack-request/<id>`（源：app/routes/external.py:1146-1214）——**创建后用它闭环跟踪到终态**。
 
-可行的替代路径：
+### 4.1 鉴权与参数
 
-1. **推荐**：调用方持久化 `id` + 业务单号 + `requester`，人工在系统页面 `http://<base_url>/request/<id>` 或 `/kanban` 查看状态与备料结果（需登录）。
-2. 若业务必须自动闭环，需要我方新增 `GET /api/external/minpack-request/<id>`（建议返回 `id/siteref/status/status_label/request_time/items[]/logs[]`）。**该接口目前不存在，调用会得到 404**，不要在对接代码里先写死。
-3. **库存预检可自动做**：`GET /api/external/part-stock/<part>`（源：external.py:911-975），可用于下单前判断「有无库存」：
+| 位置 | 名称 | 必填 | 说明 |
+|---|---|---|---|
+| Header | `X-API-Key` | 是 | 同创建接口，失败 401 `API Key 无效` |
+| Header | `X-Site-Ref` | 是 | `310`/`410`（或公司码）；也接受 query `site`（源：external.py:91-96）。缺失/非法 400 |
+| Path | `<id>` | 是 | 创建接口返回的 `id`（整数） |
+
+- **只允许查 `request_type='minpack'` 的单**；普通领料单/退料单用该接口一律 404。
+- **站点强隔离**：SQL 为 `WHERE id=%s AND siteref=%s AND request_type='minpack' AND is_deleted=0`（源：external.py:1171-1176）。跨站点、不存在、非 minpack、已逻辑删除**统一返回 404「申请单不存在」**（不返回 403，避免泄露单据是否存在）。
+- 明细不分页；超过 **200 行**截断并置 `items_truncated: true`（minpack 单正常远低于此）。
+- 只读接口：成功查询**不写** `kr_operation_log`。
+
+### 4.2 响应（HTTP 200）
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 3833,
+    "request_type": "minpack",
+    "status": "pending_prep",
+    "status_label": "待备料",
+    "siteref": "310",
+    "requester": "CODEX-QA",
+    "remark": "[QA] 查询接口验证单",
+    "is_urgent": 0,
+    "created_at": "2026-11-24 14:01:04",
+    "confirmed_at": null,
+    "items": [
+      {
+        "part_number": "A080507",
+        "quantity": 5.0,
+        "unit": "FT",
+        "price": 0.721,
+        "total": 3.61,
+        "stock_qty": 10000.0,
+        "stock_loc": "RM-D060(10000.0)"
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `data.id` | int | 申请单号（= 创建接口返回的 `id`） |
+| `data.request_type` | string | 恒为 `minpack` |
+| `data.status` | string | 机器可读状态，**终态判定只看它**，取值见 §1 |
+| `data.status_label` | string | 中文标签（`STATUS_LABELS`，取不到回退原值） |
+| `data.siteref` | string | 站点 `310`/`410` |
+| `data.requester` | string | 申请人 |
+| `data.remark` | string | 备注，无备注为空串 `""`（不会是 null） |
+| `data.is_urgent` | int | 是否加急 `0/1` |
+| `data.created_at` | string | 创建时间 `YYYY-MM-DD HH:MM:SS` |
+| `data.confirmed_at` | string/null | 确认时间（库 `confirm_time`）；minpack 无确认环节，**通常为 null**，不要靠它判终态 |
+| `data.items[].part_number` | string | 物料号 |
+| `data.items[].quantity` | number | 申请数量（decimal→float） |
+| `data.items[].unit` | string/null | 单位，CSI 未取到时为 null |
+| `data.items[].price` | number | 单价，查不到为 `0` |
+| `data.items[].total` | number | 行金额 = quantity × price（2 位小数） |
+| `data.items[].stock_qty` | number/null | 建单时库存快照（不含 floor 库位），查不到 null |
+| `data.items[].stock_loc` | string/null | 建单时库位拼接串，如 `RM-D060(10000.0)` |
+| `data.items_truncated` | bool | 仅明细 >200 行时出现，值为 `true` |
+
+- 所有数值均为 JSON number（`Decimal` 已转 `float`，NULL 转 `null`），时间统一字符串 `YYYY-MM-DD HH:MM:SS`。
+- **不返回**内部字段（审批人、签字人、`created_by`、内部备注、签名数据等）。
+
+### 4.3 错误码
+
+| HTTP | body | 场景 |
+|---|---|---|
+| 401 | `{"success":false,"error":"API Key 无效"}` | 缺 `X-API-Key` 或 Key 错 |
+| 400 | `{"success":false,"error":"缺少或无效的站点标识（X-Site-Ref），可选站点: 310, 410"}` | 站点缺失/非法 |
+| 404 | `{"success":false,"error":"申请单不存在"}` | id 不存在 / 跨站点 / 非 minpack / 已删除 |
+| 405 | 空 body | 用非 GET 方法调用路径（如 DELETE） |
+
+### 4.4 可复制 curl
+
+```bash
+curl -s -w "\nHTTP=%{http_code}\n" \
+  "http://<base_url>/api/external/minpack-request/3833" \
+  -H "X-API-Key: NAI-WIPTRACK-2026" \
+  -H "X-Site-Ref: 310"
+```
+
+真实返回（2026-11-24 本机实测，单号已清理；`\u` 为 grep/终端转义，实际是中文）：
+
+```json
+{"success":true,"data":{"id":3833,"request_type":"minpack","status":"pending_prep","status_label":"待备料",
+"siteref":"310","requester":"CODEX-QA","remark":"[QA] 查询接口验证单","is_urgent":0,
+"created_at":"2026-11-24 14:01:04","confirmed_at":null,
+"items":[{"part_number":"A080507","quantity":5.0,"unit":"FT","price":0.721,"total":3.61,
+"stock_qty":10000.0,"stock_loc":"RM-D060(10000.0)"}]}}
+```
+
+实测库内核对该单：主表 `status='prepping'` 时接口返回 `status=prepping / status_label=备料中`（源：实测）；`kr_request_item` 单行 `quantity=5.0000, price=0.7210, total_amount=3.61, stock_qty=10000.0000, stock_loc='RM-D060(10000.0)'` 与响应逐字段一致。
+
+### 4.5 轮询建议
+
+- 创建成功后**立即持久化 `id`**，按 `id` 轮询本接口，**不要靠重复 POST 探测状态**（会重复建单，见 §5）。
+- 间隔 **30~60 秒**，上限 24 小时（实测 `pending_prep` 可能长期停留，属正常，等仓库动手）。
+- **终态判定看 `status`**：
+  - `completed`（已完成）——**唯一成功终态**，停止轮询；
+  - `short`（缺料）——非终态，暂停轮询并转人工，恢复后可继续；
+  - 其余 `pending_prep` / `prepping` / `ready_pickup` 均为进行中，继续轮询。
+- `404` 视为「不可见/不存在」（跨站点或非 minpack），**停止轮询并上报**，不要改小 `id` 试错。
+- 下单前如需先判断库存，仍可调 `GET /api/external/part-stock/<part>`（源：external.py:911-975）：
 
 ```bash
 curl -s "http://<base_url>/api/external/part-stock/A080507" \
@@ -156,8 +266,6 @@ curl -s "http://<base_url>/api/external/part-stock/A080507" \
  "other_locations":[{"location":"RM-D060","qty":10000.0}]}}
 ```
 
-- **轮询建议（仅用于人工/页面跟踪，接口侧无自动能力）**：首次查询 ≥2 分钟后，间隔 1~5 分钟，上限 24 小时；见到 `completed` 视为成功终态，`short` 视为「仓库缺料，等待人工」并暂停重试。**不要靠重复 POST 来探测状态**（会重复建单）。
-- `pending_prep` 停留很久属正常（实测库内 91 张 minpack 单长期停留该状态，等仓库动手），不要因此重建。
 
 ## 5. 幂等与去重
 
@@ -184,8 +292,9 @@ curl -s "http://<base_url>/api/external/part-stock/A080507" \
 | `part_number` >128 字符 | 500 | `创建最小包装申请失败: (1406, "Data too long for column 'part_number' at row 1")` | external.py:1132-1133（实测） | 截断/修正物料号后重试；此分支**不会**留下半张单 |
 | `quantity` > 99999999.9999 | 500 | `创建最小包装申请失败: (1264, "Out of range value for column 'quantity' at row 1")` | 同上（实测） | 修正数量后重试 |
 | 数据库不可达 / 其它 DB 异常 | 500 | `创建最小包装申请失败: <原始异常>` 或框架级 `服务器内部错误: ...` | external.py:1132-1133 / app/__init__.py:230-232 | 退避重试最多 2 次（间隔 5s/30s）；仍失败上报，**不要无限重试** |
-| 用 GET 调该地址 | 405 | 空 body（Flask 默认） | 实测 | 改 POST |
-| 业务需要「查询单状态」 | 404 | 无此接口 | §4 | 走人工/页面；不要尝试伪造 session |
+| 用 GET 调创建地址 | 405 | 空 body（Flask 默认） | 实测 | 改 POST |
+| 查询 `id` 不存在 / 跨站点 / 非 minpack | 404 | `申请单不存在` | §4.3（源：external.py:1177-1179） | 停止轮询并上报；不要改小 `id` 试错 |
+| 查询缺 `X-API-Key` / Key 错 | 401 | `API Key 无效` | §4.3 | 同建单，不重试 |
 
 ## 7. 常见坑与最佳实践
 

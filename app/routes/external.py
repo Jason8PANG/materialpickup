@@ -16,6 +16,7 @@ Base：/api/external/
   POST /api/external/cutting-check              首末件检查登记（公差校验+force）
   GET  /api/external/cutting-ref?job_order=&part_number=  裁剪参数查询
   POST /api/external/minpack-request            创建最小包装申请单（X-API-Key + X-Site-Ref）
+  GET  /api/external/minpack-request/<id>       查询最小包装申请单状态（仅 minpack，站点隔离）
   POST /api/external/job-issue                  工单发料（写 kr_csi_interface，由同步器提交 sl-job-issue）
   POST /api/external/count-gain                 卷标盘盈（自动建盘盈盘点单 IS+年份+5位流水 → 自动录入 → 自动调整）
 """
@@ -28,7 +29,7 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 
 from app.config import Config
-from app.models import get_db_connection
+from app.models import STATUS_LABELS, get_db_connection
 from app.routes.wire import (_calc_item_metrics, _execute_count_adjust,
                              _gen_gain_count_no)
 from app.services.coil_length import get_base_length_mm
@@ -1137,6 +1138,80 @@ def ext_create_minpack_request():
         'id': request_id,
         'message': '最小包装申请已创建，仓库将开始备料',
     })
+
+
+MINPACK_QUERY_MAX_ITEMS = 200     # 明细不分页，超限截断并置 items_truncated
+
+
+@external_bp.route('/api/external/minpack-request/<int:request_id>', methods=['GET'])
+def ext_get_minpack_request(request_id):
+    """外部系统查询最小包装申请单状态（免登录，X-API-Key + X-Site-Ref）。
+
+    只允许查 request_type='minpack' 的单；站点强制隔离：
+      非 minpack / 跨站点 / 不存在 / 已逻辑删除 → 统一 404（不区分，避免泄露单据是否存在）。
+    明细不分页（minpack 单行少），超过 200 行截断并在 data 中置 items_truncated=true。
+    只读接口，成功查询不写 kr_operation_log。
+    """
+    err = _check_api_key()
+    if err:
+        logger.warning('外部 minpack 查询鉴权失败 id=%s ip=%s', request_id, request.remote_addr)
+        return err
+
+    site, site_err = _resolve_site()
+    if site_err:
+        logger.warning('外部 minpack 查询站点非法 id=%s ip=%s: %s', request_id, request.remote_addr, site_err)
+        return jsonify({'success': False, 'error': site_err}), 400
+
+    with get_db_connection() as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT id, siteref, request_type, status, requester, remark, is_urgent, "
+            "       created_at, confirm_time "
+            "FROM kr_material_request "
+            "WHERE id = %s AND siteref = %s AND request_type = 'minpack' AND is_deleted = 0",
+            (request_id, site)
+        )
+        row = cursor.fetchone()
+        if not row:
+            cursor.close()
+            return jsonify({'success': False, 'error': '申请单不存在'}), 404
+
+        cursor.execute(
+            "SELECT part_number, quantity, unit, price, total_amount, stock_qty, stock_loc "
+            "FROM kr_request_item WHERE request_id = %s ORDER BY id LIMIT %s",
+            (request_id, MINPACK_QUERY_MAX_ITEMS + 1)
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+
+    truncated = len(rows) > MINPACK_QUERY_MAX_ITEMS
+    rows = rows[:MINPACK_QUERY_MAX_ITEMS]
+    items = [{
+        'part_number': it['part_number'],
+        'quantity': _num(it['quantity']),
+        'unit': it['unit'],
+        'price': _num(it['price']),
+        'total': _num(it['total_amount']),
+        'stock_qty': _num(it['stock_qty']),
+        'stock_loc': it['stock_loc'],
+    } for it in rows]
+
+    data = {
+        'id': row['id'],
+        'request_type': row['request_type'],
+        'status': row['status'],
+        'status_label': STATUS_LABELS.get(row['status'], row['status']),
+        'siteref': row['siteref'],
+        'requester': row['requester'],
+        'remark': row['remark'] or '',
+        'is_urgent': int(row['is_urgent'] or 0),
+        'created_at': str(row['created_at']) if row['created_at'] else None,
+        'confirmed_at': str(row['confirm_time']) if row['confirm_time'] else None,
+        'items': items,
+    }
+    if truncated:
+        data['items_truncated'] = True
+    return jsonify({'success': True, 'data': data})
 
 
 # ================================================================== #
