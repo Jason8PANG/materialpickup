@@ -21,6 +21,7 @@ Base：/api/external/
 """
 import logging
 import re
+import time
 import uuid
 from datetime import datetime
 
@@ -31,6 +32,7 @@ from app.models import get_db_connection
 from app.routes.wire import (_calc_item_metrics, _execute_count_adjust,
                              _gen_gain_count_no)
 from app.services.coil_length import get_base_length_mm
+from app.services.csi_service import CSIClient
 from app.services.operation_log import log_operation
 from app.services.unit_convert import convert_from_mm
 
@@ -976,15 +978,87 @@ def ext_part_stock(part):
 # ================================================================== #
 #  创建最小包装申请单（外部系统免登录，MES / 服务机器人调用）
 # ================================================================== #
+def _enrich_minpack_items(site, items, max_workers=8):
+    """为 minpack 明细补全 price / stock_qty / stock_loc（并发查 CSI）。
+
+    - 每个 item 用独立 CSIClient（避免共享实例的线程安全问题；token 有进程级缓存）
+    - 失败/查不到：price=0、stock_qty=None、stock_loc=None，绝不抛错
+    - 返回新的 items 列表（不改入参对象）
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = list(items or [])
+    if not items:
+        return []
+
+    started = time.monotonic()
+
+    def _query_one(part_number):
+        """线程内纯 CSI 查询，不碰 session / request / Flask g。"""
+        defaults = {'price': 0, 'stock_qty': None, 'stock_loc': None}
+        try:
+            client = CSIClient(siteref=site)
+            inventory = client.get_inventory(part_number)
+            unit_cost = client.get_item_cost(part_number)
+        except Exception as e:
+            logger.warning('minpack 补全失败 item=%s: %s（price=0, stock=NULL）', part_number, e)
+            return defaults
+        try:
+            # 口径与 /api/validate/part-stock 一致：
+            # 排除 floor 库位 → 逐库位累加数量（不取整）→ 位置串 'Loc(qty), Loc(qty)'
+            valid_locs, stock_qty = [], 0.0
+            for inv in (inventory or []):
+                loc_name = (inv.get('Loc') or '').lower()
+                if 'floor' in loc_name:
+                    continue
+                qty = float(inv.get('QtyOnHand', 0) or 0)
+                valid_locs.append({'loc': inv.get('Loc'), 'qty': qty})
+                stock_qty += qty
+            loc_str = ', '.join([f"{l['loc']}({l['qty']})" for l in valid_locs]) if valid_locs else None
+            return {
+                'price': unit_cost if unit_cost else 0,
+                'stock_qty': stock_qty if valid_locs else None,
+                'stock_loc': loc_str,
+            }
+        except Exception as e:
+            logger.warning('minpack 补全失败 item=%s: %s（price=0, stock=NULL）', part_number, e)
+            return defaults
+
+    # 同一物料（大小写不敏感）只查一次
+    uniq = {}
+    for it in items:
+        pn = str(it.get('part_number') or '').strip()
+        if pn:
+            uniq.setdefault(pn.upper(), pn)
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(uniq) or 1)) as pool:
+        futures = {pool.submit(_query_one, pn): key for key, pn in uniq.items()}
+        for fut, key in futures.items():
+            try:
+                results[key] = fut.result()
+            except Exception as e:  # _query_one 已吞异常，这里兜底
+                logger.warning('minpack 补全失败 item=%s: %s（price=0, stock=NULL）', uniq[key], e)
+                results[key] = {'price': 0, 'stock_qty': None, 'stock_loc': None}
+
+    enriched = []
+    for it in items:
+        pn = str(it.get('part_number') or '').strip()
+        enriched.append(dict(it, **results.get(pn.upper(), {'price': 0, 'stock_qty': None, 'stock_loc': None})))
+
+    logger.info('minpack 补全 %d 项物料（CSI 并发查询，耗时 %.2fs）', len(uniq), time.monotonic() - started)
+    return enriched
+
+
 @external_bp.route('/api/external/minpack-request', methods=['POST'])
 def ext_create_minpack_request():
     """外部系统免登录创建最小包装申请单。
 
     鉴权：X-API-Key + X-Site-Ref（与其它 external 接口一致）。
-    入参 JSON：items(必填非空，每行 part_number 必填、quantity 必填且>0，
-              price/stock_qty/stock_loc 可选)、remark/is_urgent 可选、
-              requester 可选（默认 'system'，超 64 字符截断）。
-    行为：与 internal /api/requests/minpack 完全一致（复用 create_minpack_request_core），
+    入参 JSON：items(必填非空，每行仅需 part_number、quantity>0)、
+              is_urgent 可选、requester 可选（默认 'system'，超 64 字符截断）、remark 可选（可为空串）。
+              price/stock_qty/stock_loc 由服务端实时查 CSI 补全（调用方传了也会被覆盖）。
+    行为：与 internal /api/requests/minpack 一致（复用 create_minpack_request_core），
           不做工单 R 状态校验（minpack 无工单），落库后写 SUBMIT_MINPACK 操作日志。
     """
     err = _check_api_key()
@@ -1017,21 +1091,14 @@ def ext_create_minpack_request():
             return jsonify({'success': False, 'error': f'第{i+1}行 quantity 必须为数字'}), 400
         if quantity <= 0:
             return jsonify({'success': False, 'error': f'第{i+1}行 quantity 必须大于0'}), 400
-        try:
-            price = float(item['price']) if item.get('price') not in (None, '') else 0
-        except (TypeError, ValueError):
-            return jsonify({'success': False, 'error': f'第{i+1}行 price 必须为数字'}), 400
-        try:
-            stock_qty = float(item['stock_qty']) if item.get('stock_qty') not in (None, '') else None
-        except (TypeError, ValueError):
-            return jsonify({'success': False, 'error': f'第{i+1}行 stock_qty 必须为数字'}), 400
+        # price/stock_qty/stock_loc 一律服务端查 CSI 补全，忽略调用方传值
         norm_items.append({
             'part_number': part_number,
             'quantity': round(quantity, 4),
-            'price': price,
-            'stock_qty': stock_qty,
-            'stock_loc': str(item.get('stock_loc') or '').strip(),
         })
+
+    # 并发查 CSI 补全 price / stock_qty / stock_loc（查不到不阻断，失败用默认值）
+    norm_items = _enrich_minpack_items(site, norm_items)
 
     # requester 可选，默认 'system'；varchar(64) 超长截断并记日志
     requester = str(b.get('requester') or '').strip() or 'system'
