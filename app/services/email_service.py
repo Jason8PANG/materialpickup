@@ -6,6 +6,7 @@
 """
 import os
 import socket
+import re
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -54,6 +55,14 @@ def send_email(to_email, subject, html_content, *,
                   related_key=related_key, html_content=html_content,
                   sender_node=sender_node)
 
+    # 收件人支持逗号/分号/空白分隔的多地址（配置与规则表都可能给多个）
+    recipients = [a.strip() for a in re.split(r'[,;\s，；、]+', str(to_email or '')) if a.strip()]
+    recipients = list(dict.fromkeys(recipients))  # 去重保序
+    if not recipients:
+        print(f"[邮件] 收件人为空，跳过发送: {subject}")
+        log_email(result='skip', errormessage='收件人为空', **log_kw)
+        return False
+
     if not Config.SMTP_USER or not Config.SMTP_PASSWORD:
         print(f"[邮件] SMTP 未配置，跳过发送: {subject} -> {to_email}")
         print(f"[邮件] 内容预览: {html_content[:200]}...")
@@ -63,7 +72,7 @@ def send_email(to_email, subject, html_content, *,
     try:
         msg = MIMEMultipart('alternative')
         msg['From'] = f"{Header(Config.MAIL_FROM_NAME, 'utf-8').encode()} <{Config.MAIL_FROM}>"
-        msg['To'] = to_email
+        msg['To'] = ', '.join(recipients)
         msg['Subject'] = Header(subject, 'utf-8').encode()
         msg['X-Sender-Node'] = sender_node
         msg['X-App-Env'] = app_env
@@ -82,10 +91,10 @@ def send_email(to_email, subject, html_content, *,
         if Config.SMTP_USE_TLS:
             server.starttls()
         server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
-        server.sendmail(Config.MAIL_FROM, [to_email], msg.as_string())
+        server.sendmail(Config.MAIL_FROM, recipients, msg.as_string())
         server.quit()
 
-        print(f"[EMAIL] Sent OK: {subject} -> {to_email}")
+        print(f"[EMAIL] Sent OK: {subject} -> {', '.join(recipients)}")
         log_email(result='ok', **log_kw)
         return True
     except Exception as e:
