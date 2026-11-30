@@ -32,6 +32,7 @@ from app.models import get_db_connection, get_site_filter
 from app.services.csi_service import CSIClient, is_usable_source_loc
 from app.services import label_print_service
 from app.services.coil_length import get_base_length
+from app.services.coil_status import refresh_coil_status
 from app.services.unit_convert import convert_from_mm
 
 coil_bp = Blueprint('coil', __name__)
@@ -45,6 +46,7 @@ COIL_STATUS_LABELS = {
     'in_shop': '在车间',
     'issued': '已出库',
     'scrapped': '报废',
+    'used_up': '已耗完',
 }
 
 # ================= 出库登记宽表字段定义（文档 2.3，宽表存储线材加工过程参数） =================
@@ -1113,6 +1115,9 @@ def update_coil(coil_id):
             if cursor.rowcount == 0:
                 cursor.close()
                 return jsonify({'success': False, 'message': '卷标状态已变化，请刷新后重试'}), 400
+
+            # 回写 coil_length 后重算状态（历史行期初回退 coil_length，长度改动可能致耗尽/回退）
+            refresh_coil_status(cursor, coil_id, user.get('username') or 'SYSTEM')
 
             # 操作日志：detail 记录新旧值变化
             changes = []

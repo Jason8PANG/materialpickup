@@ -39,7 +39,7 @@
                     <option value="in_shop">在车间</option>
                     <option value="in_stock">在库存</option>
                     <option value="counting">盘点中</option>
-                    <option value="finished">已消完</option>
+                    <option value="used_up">已耗完</option>
                 </select>
             </div>
             <div class="col-6 col-md-2">
@@ -114,12 +114,13 @@ function loadCoils() {
             if (!resp.success) { tb.innerHTML = '<tr><td colspan="14" class="text-center text-danger">' + resp.message + '</td></tr>'; return; }
             if (resp.data.length === 0) { tb.innerHTML = '<tr><td colspan="14" class="text-center text-muted">无数据</td></tr>'; return; }
             tb.innerHTML = resp.data.map(c => {
-                // 盘点中（派生状态）优先于"已消完"显示
+                // 盘点中（派生状态）优先于"已耗完"显示
                 const isCounting = c.status_label === '盘点中';
-                const zeroRemain = c.remain_mm != null && c.remain_mm <= 0;
-                const stLabel = isCounting ? '盘点中' : (zeroRemain ? '已消完' : (c.status_label || '-'));
+                // 状态已落库（used_up）：仅在库内状态未同步（status != used_up 但剩余 ≤ 0）时兜底提示
+                const zeroRemain = c.status !== 'used_up' && c.remain_mm != null && c.remain_mm <= 0;
+                const stLabel = isCounting ? '盘点中' : (zeroRemain ? '已耗完' : (c.status_label || '-'));
                 const stBadge = isCounting ? 'bg-info text-dark'
-                    : (zeroRemain ? 'bg-dark'
+                    : ((zeroRemain || c.status === 'used_up') ? 'bg-dark'
                         : (c.status === 'in_stock' ? 'bg-success' : c.status === 'in_shop' ? 'bg-warning text-dark' : c.status === 'scrapped' ? 'bg-danger' : 'bg-secondary'));
                 return `<tr>
                 <td>${c.coil_id}</td><td>${c.part_number || '-'}</td><td>${c.lot_no || '-'}</td>

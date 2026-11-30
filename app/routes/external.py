@@ -33,6 +33,7 @@ from app.models import STATUS_LABELS, get_db_connection
 from app.routes.wire import (_calc_item_metrics, _execute_count_adjust,
                              _gen_gain_count_no)
 from app.services.coil_length import get_base_length_mm
+from app.services.coil_status import refresh_coil_status
 from app.services.csi_service import CSIClient
 from app.services.operation_log import log_operation
 from app.services.unit_convert import convert_from_mm
@@ -46,6 +47,7 @@ EXTERNAL_KEY = getattr(Config, 'EXTERNAL_API_KEY', '') or ''
 COIL_STATUS_LABELS = {
     'in_stock': '在库', 'in_shop': '在车间',
     'issued': '已出库', 'scrapped': '报废',
+    'used_up': '已耗完',
 }
 
 
@@ -339,6 +341,9 @@ def ext_create_consumption():
             operator=operator,
             now=datetime.now(),
         )
+        # 消耗写入后重算卷标状态：剩余 ≤ 0 → used_up（已耗完）。
+        # 内部吞异常（只 warning），状态维护失败不影响消耗登记本身。
+        refresh_coil_status(cur, coil_id, operator or 'SYSTEM')
         db.commit()
     return jsonify({
         'success': True,
@@ -446,6 +451,9 @@ def ext_create_scrap():
             operator=operator,
             now=datetime.now(),
         )
+        # 报废(scrap)不扣剩余，状态本不应变化；仍调一次保持幂等
+        # （例如该卷已被判 used_up，报废后无需回退）。全异常吞掉不影响报废登记。
+        refresh_coil_status(cur, coil_id, operator or 'SYSTEM')
         db.commit()
     return jsonify({
         'success': True, 'message': '报废记录已保存', 'id': new_id,
@@ -600,17 +608,22 @@ def ext_delete_consumption(record_id):
             cur.close()
             return jsonify({'success': False, 'error': '确认密码错误'}), 400
         cur.execute(
-            "SELECT id FROM kr_wire_coil_consumption WHERE id = %s AND siteref = %s",
+            "SELECT id, coil_id FROM kr_wire_coil_consumption WHERE id = %s AND siteref = %s",
             (record_id, site)
         )
-        if not cur.fetchone():
+        rec = cur.fetchone()
+        if not rec:
             cur.close()
             return jsonify({'success': False, 'error': '记录不存在'}), 404
+        deleted_coil_id = rec.get('coil_id')
         # 纵深防御：SELECT 已校验站点，DELETE 同样带 siteref 约束（防止并发下误删其它站点记录）
         cur.execute(
             "DELETE FROM kr_wire_coil_consumption WHERE id = %s AND siteref = %s",
             (record_id, site)
         )
+        # 删除后重算：累计消耗回落后剩余可能回正 → used_up 回退 in_shop
+        if deleted_coil_id:
+            refresh_coil_status(cur, deleted_coil_id, name or 'SYSTEM')
         db.commit()
     return jsonify({'success': True, 'message': '记录已删除', 'id': record_id})
 

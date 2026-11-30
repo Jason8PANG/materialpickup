@@ -22,6 +22,7 @@ from pymysql.err import IntegrityError
 from app.config import Config
 from app.models import get_db_connection, get_site_filter
 from app.services.coil_length import get_base_length, get_base_length_mm
+from app.services.coil_status import refresh_coil_status
 from app.services.csi_service import CSIClient
 from app.services.operation_log import log_from_request
 from app.services.unit_convert import convert_from_mm
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 COIL_STATUS_LABELS = {
     'in_stock': '在库', 'in_shop': '在车间',
     'issued': '已出库', 'scrapped': '报废', 'counting': '盘点中',
+    'used_up': '已耗完',
 }
 
 # 盘点差异调整 → CSI 杂项交易
@@ -210,7 +212,7 @@ def api_coils():
             d['remain_mm'] = None
             d['remain_orig'] = None
         data.append(d)
-    # 已消完筛选（派生状态：剩余 ≤ 0）
+    # 已耗完筛选（派生口径：剩余 ≤ 0，兼容历史未落库 used_up 的行）
     if status_filter == 'finished':
         data = [d for d in data if d.get('remain_mm') is not None and d['remain_mm'] <= 0]
     return jsonify({'success': True, 'data': data, 'total': len(data)})
@@ -1014,6 +1016,7 @@ def _execute_count_adjust(cur, count, items, operator, siteref, now):
 
     inserted = 0
     csi_inserted = 0
+    adjusted_coils = []   # 需要重算状态（used_up）的卷标，同一请求只算一次
     # 行号续接该盘点单已用过的最大行号（冲销后重调时避免与已过账单号冲突）
     cur.execute(
         "SELECT documentnumber FROM kr_csi_interface WHERE documentnumber LIKE %s",
@@ -1049,6 +1052,7 @@ def _execute_count_adjust(cur, count, items, operator, siteref, now):
                  count.get('siteref') or siteref)
             )
         inserted += 1
+        adjusted_coils.append(it['coil_id'])
 
         # ---- CSI 杂项收发交易（与消耗记录同事务）----
         # diff_converted 为空（计量单位无换算系数）时无法折算，跳过该卷
@@ -1093,6 +1097,11 @@ def _execute_count_adjust(cur, count, items, operator, siteref, now):
              traceid, now, operator)
         )
         csi_inserted += 1
+    # 盘点差异（count_adjust）写入后重算卷标状态：
+    # 剩余 ≤ 0 → used_up（已耗完）；盘盈使剩余回正 → 若原为 used_up 则回退 in_shop。
+    # refresh_coil_status 内部吞异常，失败不影响盘点调整主流程。
+    for cid in dict.fromkeys(adjusted_coils):
+        refresh_coil_status(cur, cid, operator or 'SYSTEM')
     # 差异调整完成 → 盘点单置为已完成（completed_at 保留盘点完成时间）
     cur.execute(
         "UPDATE kr_inventory_count SET status = 'completed' WHERE id = %s AND status = 'pending_adjust'",
