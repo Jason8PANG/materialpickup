@@ -799,6 +799,42 @@ class CSIClient:
             logger.error(f"[CSI] get_item_lots error: {e}")
             return []
 
+    def get_lot_stock(self, item: str) -> list[dict] | None:
+        """按 Lot 的实时可用库存（含分库位明细），供批次号下拉框使用。
+
+        数据源 ue_NAI_SLLotLocs（批次级余额表）：SLItemLocs(ue_GDL_SLItemLocs)
+        没有 Lot 属性（实测 `Property Lot not found`），无法按批次拆分。
+
+        过滤：只取 QtyOnHand > 0、排除 Non-Nettable / MRB 库位（MrbFlag = 1）。
+        返回 [{lot, loc, qty, um}]；**查询异常返回 None**（与「查无数据 = []」区分，
+        调用方据此返回 success=false，前端降级为自由输入）。
+        """
+        try:
+            filter_str = (f"Item = N'{item}' And QtyOnHand > 0 "
+                          f"And (MrbFlag IS NULL Or MrbFlag <> 1)")
+            props = ["Item", "Lot", "Loc", "QtyOnHand", "ItemUM"]
+            records = self._get_ido("ue_NAI_SLLotLocs", properties=props, filter_str=filter_str)
+            result = []
+            for r in records:
+                lot = str(r.get("Lot") or "").strip()
+                loc = str(r.get("Loc") or "").strip()
+                try:
+                    qty = float(r.get("QtyOnHand") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not lot or qty <= 0:
+                    continue
+                result.append({
+                    "lot": lot,
+                    "loc": loc,
+                    "qty": qty,
+                    "um": str(r.get("ItemUM") or "").strip() or None,
+                })
+            return result
+        except Exception as e:
+            logger.error(f"[CSI] get_lot_stock error item={item}: {e}")
+            return None
+
 
 def parse_job(job_full: str) -> tuple:
     """

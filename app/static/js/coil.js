@@ -9,9 +9,112 @@
     if (typeof document === 'undefined') return;
     var s = document.createElement('style');
     s.textContent = '.coil-lot-input.is-warning{border-color:#ffc107 !important;' +
-                    'box-shadow:0 0 0 0.2rem rgba(255,193,7,.25) !important;}';
+                    'box-shadow:0 0 0 0.2rem rgba(255,193,7,.25) !important;}' +
+                    /* 用 Select2 时原始 <select> 被隐藏，状态色改到它的容器上 */
+                    '.coil-lot-input.is-warning + .select2-container .select2-selection{border-color:#ffc107 !important;box-shadow:0 0 0 0.2rem rgba(255,193,7,.25) !important;}' +
+                    '.coil-lot-input.is-invalid + .select2-container .select2-selection{border-color:#dc3545 !important;}' +
+                    '.coil-lot-input.is-valid + .select2-container .select2-selection{border-color:#198754 !important;}';
     document.head.appendChild(s);
 })();
+
+/* ==========================================================
+ * 批次号可搜索下拉（Select2）：显示批号 + CSI 实时可用库存 + 分库位明细
+ * 依赖 jQuery / Select2（base 页面按需从 CDN 引入）；
+ * 未加载时自动降级为原生 <select>，输入与保存流程保持不变。
+ * ========================================================== */
+function initLotCombobox(el, partNumber, onPicked) {
+    if (!el || !partNumber) return null;
+    if (!window.jQuery || !window.jQuery.fn.select2) return null;   // 降级：保留原生文本框
+    var $ = window.jQuery, $el = $(el);
+    if ($el.data('select2')) return $el.data('select2');
+
+    // 文本框 → 下拉：Select2 只能从 <option> 读取当前选中值（input 的 value 不会显示）。
+    // 仅在 Select2 可用时替换，CDN 不可用时保留文本框，业务不受影响。
+    if (el.tagName.toLowerCase() !== 'select') {
+        var input = el;
+        var sel = document.createElement('select');
+        sel.id = input.id;
+        sel.className = (input.className || '').replace(/form-control/g, 'form-select');
+        if (input.getAttribute('data-idx') !== null) sel.setAttribute('data-idx', input.getAttribute('data-idx'));
+        sel.title = input.title || '批号(Lot)：输入关键字搜索 CSI 实时库存';
+        var cur = (input.value || '').trim();
+        sel.innerHTML = cur
+            ? '<option value="' + escapeHtml(cur) + '" selected>' + escapeHtml(cur) + '</option>'
+            : '<option value=""></option>';
+        input.parentNode.replaceChild(sel, input);
+        el = sel;
+        $el = $(sel);
+    }
+
+    $el.select2({
+        width: '100%',
+        tags: true,                 // 允许自由输入：CSI 查不到/接口失败时仍可手填批号
+        minimumInputLength: 1,      // 输入关键字才查库存，避免打开即打满 CSI
+        placeholder: '批号(Lot)：输入关键字搜索可用库存',
+        dropdownParent: $($el.closest('.modal')[0] || document.body),
+        ajax: {
+            url: '/api/validate/lot-stock',
+            dataType: 'json',
+            delay: 300,             // 防抖
+            cache: true,
+            data: function (params) {
+                return {part_number: partNumber, q: params.term || ''};
+            },
+            processResults: function (resp, params) {
+                if (!resp || !resp.success) {
+                    // CSI 不可用：提示后返回空列表，用户可按回车直接输入批号
+                    if (resp && resp.message && typeof showToast === 'function') {
+                        showToast('warning', resp.message);
+                    }
+                    return {results: []};
+                }
+                var term = String(params.term || '').toUpperCase();
+                var rows = (resp.data || []).filter(function (r) {
+                    return !term || String(r.lot).toUpperCase().indexOf(term) >= 0;
+                });
+                return {results: rows.map(function (r) {
+                    return {
+                        id: r.lot,
+                        text: r.lot + ' — 可用 ' + r.total_qty + (r.unit ? ' ' + r.unit : ''),
+                        locations: r.locations || []
+                    };
+                })};
+            }
+        },
+        templateResult: function (d) {
+            if (d.loading || !d.locations) return d.text;
+            var locHtml = d.locations.map(function (l) {
+                return escapeHtml(l.loc) + '(' + l.qty + ')';
+            }).join(' / ');
+            return $('<div><div class="lot-opt-main">' + escapeHtml(d.text) + '</div>' +
+                     (locHtml ? '<div class="lot-opt-locs">' + locHtml + '</div>' : '') + '</div>');
+        },
+        templateSelection: function (d) { return d.id ? d.id : ''; },
+        language: {
+            inputTooShort: function () { return '输入关键字搜索批号，或直接输入批号后回车'; },
+            noResults: function () { return 'CSI 无此批号，可直接按回车输入'; },
+            searching: function () { return '查询 CSI 库存…'; },
+            loadError: function () { return 'CSI 查询失败，可直接手动输入批号'; }
+        }
+    });
+
+    // 选中/关闭即触发原有校验（批号存在性 + 数量比对），保持既有保存流程
+    $el.on('select2:select', function () { if (onPicked) onPicked($el.val()); });
+    $el.on('select2:close', function () { if (onPicked && $el.val()) onPicked($el.val()); });
+    return $el.data('select2');
+}
+
+/* 程序化回填/清空批次号下拉（Select2 已初始化时同步 UI） */
+function setLotComboboxValue(el, value) {
+    if (!el) return;
+    if (window.jQuery && window.jQuery(el).data('select2')) {
+        var $el = window.jQuery(el);
+        $el.empty().append(new Option(value || '', value || '', true, true)).trigger('change');
+        return;
+    }
+    el.value = value || '';
+}
+
 
 let coilState = {
     requestId: null,
@@ -319,6 +422,18 @@ function renderCoilRows() {
             </td>
         `;
         tbody.appendChild(tr);
+    });
+
+    // 批次号改为可搜索下拉：显示批号 + CSI 实时可用量 + 分库位明细；
+    // 未加载 Select2（CDN 不可用）时保持普通下拉，不影响输入与保存
+    tbody.querySelectorAll('.coil-lot-input').forEach(function (sel) {
+        var idx = parseInt(sel.dataset.idx, 10);
+        var row = coilState.rows[idx];
+        if (!row) return;
+        initLotCombobox(sel, (row.part_number || '').trim(), function (lotNo) {
+            row.lot_no = (lotNo || '').trim();
+            validateLotForRow(idx);
+        });
     });
 }
 

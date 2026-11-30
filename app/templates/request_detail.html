@@ -92,6 +92,7 @@
                                     <th data-i18n="form.job_order">工单号码</th>
                                     <th>Part Number</th>
                                     <th style="width:100px" data-i18n="form.quantity">数量</th>
+                                    <th style="width:110px" data-i18n="detail.actual_qty">实际发料</th>
                                     <th style="width:100px" data-i18n="form.price">单价</th>
                                     <th style="width:110px" data-i18n="form.total_amount">总金额</th>
                                     <th style="width:90px" data-i18n="form.stock_qty">库存量</th>
@@ -337,7 +338,8 @@
                                 <div class="col-md-4">
                                     <label class="small text-muted" data-i18n="lots.lot_no">批号</label>
                                     <input type="text" class="form-control form-control-sm" id="itemLotNo" maxlength="64"
-                                           placeholder="Lot / 批号" onblur="validateNewItemLotNo()">
+                                           placeholder="Lot / 批号" title="批号(Lot)：可输入关键字搜索 CSI 实时库存"
+                                           onblur="validateNewItemLotNo()">
                                 </div>
                                 <div class="col-md-3">
                                     <label class="small text-muted" data-i18n="lots.loc">库位</label>
@@ -467,9 +469,22 @@
     </div>
 </div>
 {% endblock %}
+{% block head %}
+<link href="https://unpkg.com/select2@4.1.0-rc.0/dist/css/select2.min.css" rel="stylesheet">
+<style>
+    /* 批次号 combobox：选项主行 + 分库位明细行 */
+    .lot-opt-main { font-weight: 600; }
+    .lot-opt-locs { font-size: 11px; color: #6c757d; line-height: 1.2; }
+    .select2-container--default .select2-selection--single { height: 31px; line-height: 29px; }
+    .select2-container--default .select2-selection--single .select2-selection__arrow { height: 29px; }
+    .select2-container { min-width: 180px; }
+</style>
+{% endblock %}
 {% block scripts %}
+<script src="https://unpkg.com/jquery@3.7.1/dist/jquery.min.js"></script>
+<script src="https://unpkg.com/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="https://unpkg.com/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
-<script src="{{ url_for('static', filename='js/coil.js') }}?v=20261102a"></script>
+<script src="{{ url_for('static', filename='js/coil.js') }}?v=20261130c"></script>
 <script>
 const REQUEST_ID = {{ request_id }};
 let userRole = '{{ session.user.role }}';
@@ -678,7 +693,7 @@ function renderItems(items) {
     const tbody = document.getElementById('itemsDetailBody');
     const countEl = document.getElementById('detailItemCount');
     if (!items || items.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="12" class="text-center text-muted" data-i18n="detail.no_items">暂无明细</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="13" class="text-center text-muted" data-i18n="detail.no_items">暂无明细</td></tr>';
         if (countEl) countEl.textContent = '0';
         return;
     }
@@ -688,6 +703,19 @@ function renderItems(items) {
     items.forEach(function (item, i) {
         const tr = document.createElement('tr');
         const coilIsAB = isABPart(item.part_number);
+
+        /* 实际发料：A/B 料=卷标长度合计，非 A/B 料=批次数量合计（后端 actual_qty）
+           实际发料 < 申请数量 → 红色 + title 提示差额；无记录（null）显示 '-' 不标红 */
+        const reqQtyNum = parseFloat(item.quantity);
+        const actualNum = (item.actual_qty === null || item.actual_qty === undefined)
+            ? null : parseFloat(item.actual_qty);
+        const actualShort = actualNum !== null && !isNaN(reqQtyNum) && actualNum < reqQtyNum;
+        const gap = actualShort ? Math.round((reqQtyNum - actualNum) * 10000) / 10000 : 0;
+        const actualCell = actualNum === null
+            ? '<span class="text-muted">-</span>'
+            : '<span class="' + (actualShort ? 'text-danger fw-bold' : '') + '"' +
+              (actualShort ? ' title="' + escapeHtml(__('detail.actual_gap')) + ' ' + gap + ' ' + escapeHtml(item.unit || '') + '"' : '') +
+              '>' + actualNum + '</span>';
         // 已录卷标判定：coilState.existingCoils（coil.js 维护）中该 item 存在未删除记录即已录（绿底优先）
         const hasCoil = !!(typeof coilState !== 'undefined' && coilState && coilState.existingCoils &&
                            coilState.existingCoils.some(function (c) {
@@ -732,6 +760,7 @@ function renderItems(items) {
             <td><strong>${escapeHtml(item.job_order)}</strong></td>
             <td>${escapeHtml(item.part_number)}</td>
             <td class="text-end">${item.quantity}</td>
+            <td class="text-end">${actualCell}</td>
             <td class="text-end">${item.price != null ? item.price : '-'}</td>
             <td class="text-end"><strong>${item.total_amount != null ? item.total_amount : '-'}</strong></td>
             <td class="text-end">${item.stock_qty != null ? item.stock_qty : '-'}</td>
@@ -813,9 +842,14 @@ function openItemLotsModal(itemId, partNumber, qty, requestId, unit) {
         '- ' + partNumber + '（申请 ' + qty + '）';
     document.getElementById('itemLotsBody').innerHTML =
         '<tr><td colspan="4" class="text-center text-muted">加载中...</td></tr>';
-    document.getElementById('itemLotNo').value = '';
+    // 新增批次行的批号：重建可搜索下拉（物料可能与本单多行不同，故每次打开重建）
+    var lotSel = document.getElementById('itemLotNo');
+    if (window.jQuery && jQuery(lotSel).data('select2')) jQuery(lotSel).select2('destroy');
+    lotSel.innerHTML = '<option value=""></option>';
+    setLotComboboxValue(lotSel, '');
+    initLotCombobox(lotSel, partNumber, function () { validateNewItemLotNo(); });
     document.getElementById('itemLotQty').value = '';
-    clearLotValidateState(document.getElementById('itemLotNo'));
+    clearLotValidateState(lotSel);
     clearLotValidateState(document.getElementById('itemLotQty'));
     updateNewLotLocHint('');
     document.getElementById('itemLotsShortAlert').classList.add('d-none');
@@ -887,6 +921,14 @@ function renderLotRows() {
     var alertEl = document.getElementById('itemLotsShortAlert');
     if (_lotTotals.short) alertEl.classList.remove('d-none');
     else alertEl.classList.add('d-none');
+
+    // 编辑行的批号：可搜索下拉（批号 + CSI 实时可用量 + 分库位明细）
+    if (_editingLotId) {
+        var editSel = document.getElementById('lot_edit_no_' + _editingLotId);
+        initLotCombobox(editSel, (_lotCtx && _lotCtx.partNumber) || '', function () {
+            validateEditItemLotNo(_editingLotId);
+        });
+    }
 }
 
 /* 批号有效性 + 发放数量 ≤ Lot on-hand 校验（复用卷标 /api/coils/validate-lot）
@@ -1107,7 +1149,7 @@ function doSaveItemLot(lotId, lotNo, qty) {
     var done = function (resp) {
         _editingLotId = null;
         if (!lotId) {
-            document.getElementById('itemLotNo').value = '';
+            setLotComboboxValue(document.getElementById('itemLotNo'), '');
             document.getElementById('itemLotQty').value = '';
             clearLotValidateState(document.getElementById('itemLotNo'));
             clearLotValidateState(document.getElementById('itemLotQty'));

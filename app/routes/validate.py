@@ -153,6 +153,60 @@ def api_part_stock():
     })
 
 
+@validate_bp.route('/api/validate/lot-stock', methods=['GET'])
+def api_lot_stock():
+    """批次号下拉用：按 Part Number 查实时可用库存，按 Lot 聚合 + 分库位明细。
+
+    返回 data 按 lot 升序：[{lot, total_qty, unit, locations:[{loc,qty}]}]
+    CSI 查询失败 → success=false（HTTP 200），前端降级为自由输入。
+    """
+    user = session.get('user')
+    if not user:
+        return jsonify({'success': False, 'message': '未登录'}), 401
+
+    part_number = (request.args.get('part_number') or '').strip()
+    if not part_number:
+        return jsonify({'success': False, 'message': '请输入Part Number'}), 400
+
+    siteref = request.args.get('siteref') or user.get('siteref', '310')
+    client = CSIClient(siteref=siteref)
+
+    rows = client.get_lot_stock(part_number)
+    if rows is None:
+        return jsonify({'success': False, 'message': 'CSI 库存查询失败，可直接手动输入批号'})
+
+    # 按 Lot 聚合，排除库位名含 floor 的行（车间在制库位，不是仓库可用库存）
+    agg = {}
+    unit = None
+    for r in rows:
+        loc = r.get('loc') or ''
+        if 'floor' in loc.lower():
+            continue
+        qty = float(r.get('qty') or 0)
+        if qty <= 0:
+            continue
+        lot = r.get('lot') or ''
+        if not lot:
+            continue
+        unit = unit or r.get('um')
+        bucket = agg.get(lot)
+        if not bucket:
+            bucket = {'lot': lot, 'total_qty': 0.0, 'unit': None, 'locations': []}
+            agg[lot] = bucket
+        bucket['locations'].append({'loc': loc, 'qty': round(qty, 4)})
+        bucket['total_qty'] = round(bucket['total_qty'] + qty, 4)
+
+    data = [agg[k] for k in sorted(agg.keys())]
+    if data and not unit:
+        # 批次行未带 ItemUM 时，兜底查一次物料单位（仅首屏一次，不做逐行查询）
+        unit = client.get_item_unit(part_number)
+    for d in data:
+        d['unit'] = unit
+        d['locations'].sort(key=lambda x: -x['qty'])
+
+    return jsonify({'success': True, 'data': data})
+
+
 @validate_bp.route('/api/validate/part-lots', methods=['GET'])
 def api_part_lots():
     """查询物料批号库存，按 FIFO 排序，排除 floor 库位"""
