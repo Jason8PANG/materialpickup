@@ -122,7 +122,9 @@ def _refresh(cursor, coil_id, operator):
         # 单位未收录换算系数 / 期初缺失 → 不判断
         return None
 
-    if remain_mm <= 0:
+    # 剩余 ≤ COIL_EXHAUST_MM（默认 1mm）即视为耗尽：吸收 FT↔mm 换算取整产生的零头。
+    # 回退条件用同一阈值取反，避免「刚标 used_up 又因零点几毫米判回未耗尽」的抖动。
+    if remain_mm <= Config.COIL_EXHAUST_MM:
         target = USED_UP
     elif current == USED_UP:
         target = 'in_shop'   # 退料 / 冲销后剩余回正 → 回退
