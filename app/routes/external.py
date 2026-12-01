@@ -171,7 +171,7 @@ def ext_coil_lookup(coil_id):
             return jsonify({'success': False, 'error': '卷标不存在'}), 404
         cur.execute(
             "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust','split_out')",
             (coil_id,)
         )
         used = float(cur.fetchone()['used'] or 0)
@@ -278,7 +278,7 @@ def ext_create_consumption():
             return jsonify({'success': False, 'error': f'卷标 {coil_id} 正在盘点中（已锁定），不允许消耗'}), 400
         cur.execute(
             "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust','split_out')",
             (coil_id,)
         )
         used = float(cur.fetchone()['used'] or 0)
@@ -407,7 +407,7 @@ def ext_create_scrap():
         # 但校验用「本次 scrap + used ≤ total_mm」判断本次报废是否超剩余
         cur.execute(
             "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+            "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust','split_out')",
             (coil_id,)
         )
         used = float(cur.fetchone()['used'] or 0)
@@ -1512,7 +1512,7 @@ def ext_count_gain():
             # 与建盘点单一致：已用长度含正常消耗与历史盘点调整
             cur.execute(
                 "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-                "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+                "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust','split_out')",
                 (coil_id,)
             )
             used_mm = float(cur.fetchone()['used'] or 0)

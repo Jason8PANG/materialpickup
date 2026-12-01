@@ -53,6 +53,8 @@ PAGES = [
 
     {'key': 'wire_coils', 'path': '/wire/coils', 'name': '卷标查询', 'group': '线材管理',
      'default_roles': _WIRE_VIEW},
+    {'key': 'wire_coil_split', 'path': '/wire/coil-split', 'name': '卷标拆分', 'group': '线材管理',
+     'default_roles': _WH_ADMIN},
     {'key': 'wire_consumption', 'path': '/wire/consumption', 'name': '线材消耗查询', 'group': '线材管理',
      'default_roles': _WIRE_VIEW},
     {'key': 'wire_scrap', 'path': '/wire/scrap', 'name': '线材报废查询', 'group': '线材管理',

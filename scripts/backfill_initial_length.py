@@ -18,7 +18,8 @@ coil_length 被回写的充要特征是：**存在一条 kr_return_item，其 re
 
     initial_length = coil_length + used_mm_at_writeback / factor
 
-其中 used_mm_at_writeback 只统计**退料单创建之前**的消耗（consumption+count_adjust），
+其中 used_mm_at_writeback 只统计**退料单创建之前**的消耗
+（consumption + count_adjust + split_out），
 因为退料后可能继续消耗（换新的退料单），那部分消耗不属于被扣减的那一段。
 
 判定「人工改过长度」的依据
@@ -127,7 +128,7 @@ def load_data(cursor):
     # 消耗记录：卷标 → [(created_at, out_length)]
     cursor.execute(
         "SELECT coil_id, out_length, created_at FROM kr_wire_coil_consumption "
-        "WHERE consume_type IN ('consumption','count_adjust') ORDER BY created_at, id"
+        "WHERE consume_type IN ('consumption','count_adjust','split_out') ORDER BY created_at, id"
     )
     consumptions = {}
     for r in cursor.fetchall():

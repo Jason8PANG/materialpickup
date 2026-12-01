@@ -52,7 +52,7 @@
                         </ul>
                     </li>
                     {% endif %}
-                    {% if can_access_page('wire_coils') or can_access_page('wire_consumption') or can_access_page('wire_scrap') or can_access_page('return_review') or can_access_page('wire_adjust') or can_access_page('csi_interface') or can_access_page('cutting_specs') or can_access_page('cutting_checks') %}
+                    {% if can_access_page('wire_coils') or can_access_page('wire_coil_split') or can_access_page('wire_consumption') or can_access_page('wire_scrap') or can_access_page('return_review') or can_access_page('wire_adjust') or can_access_page('csi_interface') or can_access_page('cutting_specs') or can_access_page('cutting_checks') %}
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
                             <i class="fas fa-tasks me-1"></i><span data-i18n="nav.wire">线材管理</span>
@@ -60,6 +60,9 @@
                         <ul class="dropdown-menu">
                             {% if can_access_page('wire_coils') %}
                             <li><a class="dropdown-item" href="/wire/coils"><i class="fas fa-tags me-2"></i><span data-i18n="nav.wire_coils">卷标查询</span></a></li>
+                            {% endif %}
+                            {% if can_access_page('wire_coil_split') %}
+                            <li><a class="dropdown-item" href="/wire/coil-split"><i class="fas fa-cut me-2"></i><span data-i18n="nav.wire_coil_split">卷标拆分</span></a></li>
                             {% endif %}
                             {% if can_access_page('wire_consumption') %}
                             <li><a class="dropdown-item" href="/wire/consumption"><i class="fas fa-chart-line me-2"></i><span data-i18n="nav.wire_consumption">线材消耗查询</span></a></li>

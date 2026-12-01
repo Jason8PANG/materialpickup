@@ -144,7 +144,7 @@ def _coil_remain_length(cur, coil_id: str):
         return 0.0
     cur.execute(
         "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-        "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+        "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust','split_out')",
         (coil_id,)
     )
     used = float(cur.fetchone()['used'] or 0)

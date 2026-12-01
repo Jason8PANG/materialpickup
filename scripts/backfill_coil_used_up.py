@@ -12,7 +12,7 @@
 --------------------------------------------------
     剩余量(mm) = 期初长度 × 换算系数 - 累计消耗(mm)      ≤ 0 即命中
     期初长度   = COALESCE(initial_length, coil_length)   （initial_length 优先）
-    累计消耗   = kr_wire_coil_consumption 中 consume_type IN ('consumption','count_adjust')
+    累计消耗   = kr_wire_coil_consumption 中 consume_type IN ('consumption','count_adjust','split_out')
                  （scrap 报废不扣剩余）
     换算系数   = M=1000 / FT=304.8 / CM=10 / IN=25.4，单位未收录 → 跳过不判断
 
@@ -62,7 +62,7 @@ FROM kr_wire_coil c
 LEFT JOIN (
     SELECT coil_id, SUM(out_length) AS used
     FROM kr_wire_coil_consumption
-    WHERE consume_type IN ('consumption', 'count_adjust')
+    WHERE consume_type IN ('consumption', 'count_adjust', 'split_out')
     GROUP BY coil_id
 ) k ON k.coil_id = c.coil_id
 WHERE c.is_deleted = 0

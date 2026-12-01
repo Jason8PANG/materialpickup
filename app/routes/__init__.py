@@ -199,3 +199,13 @@ def csi_interface_page():
     if not session.get('user'):
         return redirect(url_for('pages.login_page'))
     return render_template('csi_interface.html')
+
+
+@pages.route('/wire/coil-split')
+def coil_split_page():
+    """卷标拆分（车间 → 仓库 STOCK 退回；权限与 wire_coils 一致，见 page_registry）"""
+    if not session.get('user'):
+        return redirect(url_for('pages.login_page'))
+    if session['user']['role'] not in ('warehouse', 'admin'):
+        return '权限不足', 403
+    return render_template('wire_coil_split.html')

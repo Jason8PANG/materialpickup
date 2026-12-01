@@ -22,10 +22,10 @@ from pymysql.err import IntegrityError
 from app.config import Config
 from app.models import get_db_connection, get_site_filter
 from app.services.coil_length import get_base_length, get_base_length_mm
-from app.services.coil_status import refresh_coil_status
+from app.services.coil_status import refresh_coil_status, CONSUME_TYPES_SQL
 from app.services.csi_service import CSIClient
 from app.services.operation_log import log_from_request
-from app.services.unit_convert import convert_from_mm
+from app.services.unit_convert import convert_from_mm, convert_to_mm
 from app.utils import WhereBuilder, is_en
 
 wire_bp = Blueprint('wire', __name__)
@@ -175,7 +175,7 @@ def api_coils():
         cur.execute(
             f"SELECT c.*, "
             f"COALESCE((SELECT SUM(out_length) FROM kr_wire_coil_consumption k "
-            f"WHERE k.coil_id = c.coil_id AND k.consume_type IN ('consumption','count_adjust')), 0) AS used_mm "
+            f"WHERE k.coil_id = c.coil_id AND k.consume_type IN {CONSUME_TYPES_SQL}), 0) AS used_mm "
             f"FROM kr_wire_coil c WHERE {where} ORDER BY c.id DESC LIMIT 500",
             params
         )
@@ -475,7 +475,7 @@ def export_coils():
         cur.execute(
             f"SELECT c.*, "
             f"COALESCE((SELECT SUM(out_length) FROM kr_wire_coil_consumption k "
-            f"WHERE k.coil_id = c.coil_id AND k.consume_type IN ('consumption','count_adjust')), 0) AS used_mm "
+            f"WHERE k.coil_id = c.coil_id AND k.consume_type IN {CONSUME_TYPES_SQL}), 0) AS used_mm "
             f"FROM kr_wire_coil c WHERE {where} ORDER BY c.id DESC",
             params
         )
@@ -526,6 +526,312 @@ def export_coils():
         mimetype='text/csv; charset=utf-8',
         headers={'Content-Disposition': 'attachment; filename=coils.csv'}
     )
+
+
+# ================================================================== #
+#  卷标拆分（车间 → 仓库 STOCK，方案 C：不生成新卷标）
+# ================================================================== #
+# 业务：卷标领到车间后，因尾数调整 / MRB 料处理 / 品质问题等，把**部分数量**退回仓库。
+# 口径：
+#   - 不生成新卷标；原卷标写一条 consume_type='split_out' 的消耗流水扣减剩余
+#     （out_length 为正值 mm；语义由 split_out 区分，写负值会让剩余变大，是错的）；
+#   - 退回的量只记流水，**以后不能再领用**（要再用需重新生成新卷标）；
+#   - CSI 过账 sl-qty-move：车间库位 → 目标库位（默认 STOCK）。
+COIL_SPLIT_REASONS = [
+    {'code': 'tail_adjust', 'label': '尾数调整', 'label_en': 'Tail adjustment'},
+    {'code': 'mrb', 'label': 'MRB料处理', 'label_en': 'MRB disposition'},
+    {'code': 'quality', 'label': '品质问题', 'label_en': 'Quality issue'},
+    {'code': 'other', 'label': '其他', 'label_en': 'Other'},
+]
+COIL_SPLIT_REASON_CODES = tuple(r['code'] for r in COIL_SPLIT_REASONS)
+COIL_SPLIT_REASON_LABELS = {r['code']: r['label'] for r in COIL_SPLIT_REASONS}
+# 允许拆分的卷标状态：在车间（正常场景）/ 在库（未领用或已退回仓库的卷标）
+COIL_SPLIT_ALLOWED_STATUSES = ('in_shop', 'in_stock')
+COIL_SPLIT_DEFAULT_TO_LOCATION = 'STOCK'
+# 拆分数量与剩余量比较的容差（原始单位；吸收 FT↔mm 换算的 3 位小数进位误差）
+COIL_SPLIT_TOLERANCE = 0.001
+
+
+def _coil_used_mm(cur, coil_id):
+    """该卷标累计消耗(mm)：口径统一为 consumption / count_adjust / split_out"""
+    cur.execute(
+        "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
+        f"WHERE coil_id = %s AND consume_type IN {CONSUME_TYPES_SQL}",
+        (coil_id,)
+    )
+    return float((cur.fetchone() or {}).get('used') or 0)
+
+
+def _coil_split_remain(cur, coil):
+    """返回 (remain_mm, remain_orig, factor)：剩余量(mm) 与原始单位剩余量
+
+    基准取 initial_length（coil_length 会被退料流程回写成剩余长度，见 services/coil_length）。
+    单位未收录换算系数 / 期初长度缺失 → factor 为 None、两个剩余量均为 None。
+    """
+    factor = _factor(coil.get('unit'))
+    base_mm = get_base_length_mm(coil)
+    if not factor or base_mm is None:
+        return None, None, factor
+    remain_mm = round(base_mm - _coil_used_mm(cur, coil['coil_id']), 4)
+    return remain_mm, convert_from_mm(remain_mm, coil.get('unit')), factor
+
+
+@wire_bp.route('/api/wire/coil-split/lookup/<coil_id>', methods=['GET'])
+def api_coil_split_lookup(coil_id):
+    """拆分表单自动带出：物料 / 批次 / 单位 / 库位 / 状态 / 当前剩余"""
+    user, err = _check_login()
+    if err:
+        return err
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            "SELECT coil_id, part_number, lot_no, unit, loc, status, siteref, "
+            "coil_length, initial_length FROM kr_wire_coil "
+            "WHERE coil_id = %s AND is_deleted = 0",
+            (coil_id,)
+        )
+        coil = cur.fetchone()
+        if not coil:
+            return jsonify({'success': False, 'message': f'卷标 {coil_id} 不存在'}), 404
+        site_filter, site_params = get_site_filter(user)
+        if site_filter and coil.get('siteref') != site_params[0]:
+            return jsonify({'success': False, 'message': '无权访问该站点数据'}), 403
+        remain_mm, remain_orig, factor = _coil_split_remain(cur, coil)
+    return jsonify({'success': True, 'data': {
+        'coil_id': coil.get('coil_id'),
+        'part_number': coil.get('part_number'),
+        'lot_no': coil.get('lot_no'),
+        'unit': coil.get('unit'),
+        'loc': coil.get('loc'),
+        'status': coil.get('status'),
+        'status_label': COIL_STATUS_LABELS.get(coil.get('status'), coil.get('status') or ''),
+        'siteref': coil.get('siteref'),
+        'initial_length': _r4(get_base_length(coil)),
+        'remain_mm': remain_mm,
+        'remain_orig': remain_orig,
+        'factor': factor,
+        'can_split': coil.get('status') in COIL_SPLIT_ALLOWED_STATUSES and (remain_orig or 0) > 0,
+    }})
+
+
+@wire_bp.route('/api/wire/coil-split/options', methods=['GET'])
+def api_coil_split_options():
+    """拆分下拉选项：原因预设 + CSI 实时库位列表（失败降级为 ['STOCK']）"""
+    user, err = _check_login()
+    if err:
+        return err
+    siteref = str(user.get('siteref') or '410')
+    locations = []
+    try:
+        locations = CSIClient(siteref).get_locations()
+    except Exception as e:      # CSI 不可用不能阻断页面
+        logger.warning('[卷标拆分] CSI 库位查询失败，降级为 STOCK：%s', e)
+        locations = []
+    if not locations:
+        locations = [COIL_SPLIT_DEFAULT_TO_LOCATION]
+    return jsonify({'success': True, 'data': {
+        'reasons': COIL_SPLIT_REASONS,
+        'locations': locations,
+        'default_location': COIL_SPLIT_DEFAULT_TO_LOCATION,
+    }})
+
+
+@wire_bp.route('/api/wire/coil-split', methods=['POST'])
+def api_coil_split_create():
+    """卷标拆分：原卷标扣减 + split_out 流水 + 拆分单 + CSI sl-qty-move（同事务）"""
+    user, err = _check_login()
+    if err:
+        return err
+    if user['role'] not in ('warehouse', 'admin'):
+        return jsonify({'success': False, 'message': '仅仓库/管理员可执行卷标拆分'}), 403
+
+    data = request.get_json() or {}
+    coil_id = str(data.get('coil_id') or '').strip()
+    if not coil_id:
+        return jsonify({'success': False, 'message': '请输入卷标ID'}), 400
+    try:
+        split_qty = round(float(data.get('split_qty')), 4)
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '拆分数量格式无效'}), 400
+    if split_qty <= 0:
+        return jsonify({'success': False, 'message': '拆分数量必须大于 0'}), 400
+    reason_code = str(data.get('reason_code') or '').strip()
+    if reason_code not in COIL_SPLIT_REASON_CODES:
+        return jsonify({'success': False,
+                        'message': f'拆分原因非法，仅支持 {"/".join(COIL_SPLIT_REASON_CODES)}'}), 400
+    reason_text = str(data.get('reason_text') or '').strip()[:255] or None
+    to_location = str(data.get('to_location') or '').strip() or COIL_SPLIT_DEFAULT_TO_LOCATION
+    operator = user.get('username') or 'SYSTEM'
+    now = datetime.now()
+
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            "SELECT coil_id, part_number, lot_no, unit, loc, status, siteref, "
+            "coil_length, initial_length, is_deleted FROM kr_wire_coil WHERE coil_id = %s",
+            (coil_id,)
+        )
+        coil = cur.fetchone()
+        if not coil or coil.get('is_deleted'):
+            cur.close()
+            return jsonify({'success': False, 'message': f'卷标 {coil_id} 不存在'}), 400
+
+        # 站点隔离：非 admin（或 admin 已选站点）只能操作本站点卷标
+        site_filter, site_params = get_site_filter(user)
+        if site_filter and coil.get('siteref') != site_params[0]:
+            cur.close()
+            return jsonify({'success': False, 'message': '无权操作其他站点的卷标'}), 403
+
+        status = (coil.get('status') or '').strip()
+        if status not in COIL_SPLIT_ALLOWED_STATUSES:
+            cur.close()
+            return jsonify({
+                'success': False,
+                'message': f'卷标 {coil_id} 当前状态为「'
+                           f'{COIL_STATUS_LABELS.get(status, status) or "未知"}」，'
+                           f'仅「在车间 / 在库」的卷标可拆分'
+            }), 400
+
+        remain_mm, remain_orig, factor = _coil_split_remain(cur, coil)
+        if not factor:
+            cur.close()
+            return jsonify({'success': False,
+                            'message': f'卷标单位「{coil.get("unit") or "空"}」未收录换算系数，无法拆分'}), 400
+        if remain_mm is None:
+            cur.close()
+            return jsonify({'success': False, 'message': f'卷标 {coil_id} 缺少期初长度，无法计算剩余量'}), 400
+        if split_qty > float(remain_orig or 0) + COIL_SPLIT_TOLERANCE:
+            cur.close()
+            return jsonify({
+                'success': False,
+                'message': f'拆分数量 {split_qty:g} {coil.get("unit") or ""} 超过当前剩余 '
+                           f'{float(remain_orig or 0):g} {coil.get("unit") or ""}'
+            }), 400
+
+        split_mm = convert_to_mm(split_qty, coil.get('unit'))
+        if not split_mm or split_mm <= 0:
+            cur.close()
+            return jsonify({'success': False, 'message': '拆分数量换算为 mm 失败'}), 400
+
+        from_location = (coil.get('loc') or '').strip() or Config.CSI_TO_LOCATION
+        remark = f'{COIL_SPLIT_REASON_LABELS.get(reason_code, reason_code)}→{to_location}'
+        if reason_text:
+            remark = f'{remark}：{reason_text}'[:255]
+
+        try:
+            # 1) 拆分单
+            cur.execute(
+                "INSERT INTO kr_coil_split "
+                "(siteref, coil_id, part_number, lot_no, unit, split_qty, split_mm, reason_code, "
+                " reason_text, to_location, from_location, operator, remark, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (str(coil.get('siteref') or ''), coil_id, coil.get('part_number') or '',
+                 coil.get('lot_no'), coil.get('unit') or '', split_qty, split_mm, reason_code,
+                 reason_text, to_location, from_location, operator, remark, now)
+            )
+            split_id = cur.lastrowid
+
+            # 2) 消耗流水：split_out + out_length 正值（剩余 = 期初 - SUM(out_length)）
+            cur.execute(
+                "INSERT INTO kr_wire_coil_consumption "
+                "(coil_id, job_order, part_number, consume_type, out_length, unit, "
+                " converted_length, converted_unit, operator, remark, created_at, "
+                " stage, is_manual, siteref) "
+                "VALUES (%s, %s, %s, 'split_out', %s, %s, %s, %s, %s, %s, %s, 'complete', 1, %s)",
+                (coil_id, f'SPLIT-{split_id}', coil.get('part_number') or '',
+                 split_mm, coil.get('unit'), split_qty, coil.get('unit'),
+                 operator, remark, now, coil.get('siteref'))
+            )
+
+            # 3) 状态重算（剩余 ≤ 阈值 → used_up）
+            refresh_coil_status(cur, coil_id, operator)
+
+            # 4) CSI 移库（车间库位 → 目标库位），复用 services.csi_interface 入队逻辑
+            from app.services.csi_interface import enqueue_split_qty_move
+            csi_row_id = enqueue_split_qty_move(
+                cur, split_id, coil, split_qty, to_location, operator, now)
+            cur.execute("UPDATE kr_coil_split SET csi_row_id = %s WHERE id = %s",
+                        (csi_row_id, split_id))
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.exception('[卷标拆分] 卷标 %s 拆分 %s 失败，已回滚：%s', coil_id, split_qty, e)
+            cur.close()
+            return jsonify({'success': False, 'message': f'拆分失败，已回滚：{e}'}), 500
+
+        # 拆分后剩余（原始单位 / mm），用于响应与页面提示
+        remain_after_mm, remain_after, _ = _coil_split_remain(cur, coil)
+        cur.close()
+
+    log_from_request(
+        'wire_coil_split', 'split',
+        siteref=str(coil.get('siteref') or ''), target_type='coil_split', target_id=split_id,
+        target_key=coil_id, operator=operator, result='ok',
+        detail={'split_qty': split_qty, 'split_mm': split_mm, 'unit': coil.get('unit'),
+                'reason_code': reason_code, 'to_location': to_location,
+                'from_location': from_location, 'csi_row_id': csi_row_id,
+                'remain_before': remain_orig, 'remain_after': remain_after},
+    )
+    return jsonify({
+        'success': True,
+        'split_id': split_id,
+        'split_qty': split_qty,
+        'split_mm': split_mm,
+        'unit': coil.get('unit'),
+        'remain_after': remain_after,
+        'remain_after_mm': remain_after_mm,
+        'csi_row_id': csi_row_id,
+        'message': f'卷标 {coil_id} 已拆分 {split_qty:g} {coil.get("unit") or ""} 退回 {to_location}，'
+                   f'剩余 {float(remain_after or 0):g} {coil.get("unit") or ""}',
+    })
+
+
+@wire_bp.route('/api/wire/coil-split', methods=['GET'])
+def api_coil_split_list():
+    """拆分历史列表（站点隔离，LIMIT 200，id DESC）"""
+    user, err = _check_login()
+    if err:
+        return err
+    wb = WhereBuilder(['1=1'])
+    args = request.args
+    if args.get('coil_id'):
+        wb.add('s.coil_id LIKE %s', f"%{args['coil_id'].strip()}%")
+    if args.get('part_number'):
+        wb.add('s.part_number LIKE %s', f"%{args['part_number'].strip()}%")
+    if args.get('reason_code'):
+        reason = args['reason_code'].strip()
+        if reason not in COIL_SPLIT_REASON_CODES:
+            return jsonify({'success': False, 'message': '拆分原因参数非法'}), 400
+        wb.add('s.reason_code = %s', reason)
+    if args.get('date_from'):
+        wb.add('DATE(s.created_at) >= %s', args['date_from'].strip())
+    if args.get('date_to'):
+        wb.add('DATE(s.created_at) <= %s', args['date_to'].strip())
+    site_filter, site_params = get_site_filter(user)
+    if site_filter:
+        wb.add(f's.{site_filter}', *site_params)
+    where, params = wb.build()
+
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            f"SELECT s.*, csi.status AS csi_status, csi.documentnumber AS csi_document, "
+            f"csi.errormessage AS csi_error "
+            f"FROM kr_coil_split s "
+            f"LEFT JOIN kr_csi_interface csi ON csi.id = s.csi_row_id "
+            f"WHERE {where} ORDER BY s.id DESC LIMIT 200",
+            params
+        )
+        rows = cur.fetchall()
+    data = []
+    for r in rows:
+        d = dict(r)
+        d['split_qty'] = _r4(d.get('split_qty'))
+        d['split_mm'] = _r4(d.get('split_mm'))
+        d['reason_label'] = COIL_SPLIT_REASON_LABELS.get(d.get('reason_code'), d.get('reason_code'))
+        d['created_at'] = _iso(d.get('created_at'))
+        data.append(d)
+    return jsonify({'success': True, 'data': data, 'total': len(data)})
 
 
 # ================================================================== #
@@ -1338,7 +1644,7 @@ def api_create_count():
                 continue
             cur.execute(
                 "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-                "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+                f"WHERE coil_id = %s AND consume_type IN {CONSUME_TYPES_SQL}",
                 (cid,)
             )
             used_mm = float(cur.fetchone()['used'] or 0)

@@ -1,10 +1,12 @@
 """CSI 库位转移接口表（kr_csi_interface）入队
 
-三个入口：
+四个入口：
   - 完成备料 enqueue_qty_move()：仓库库位 → Floor-Core（正向）
   - 回到备料 enqueue_reverse_qty_move()：Floor-Core → 仓库库位（反向，from/to 对调）
   - 退料复核 enqueue_return_qty_move()：Floor-Core → 退回库位（正向，单卷一条，
     单号 = 退料单号 + 单内行号）
+  - 卷标拆分 enqueue_split_qty_move()：车间卷标库位 → 目标库位（正向，默认 STOCK，
+    单号 = SPL{split_id}）
 
 完成备料时把需同步给宝鼎 Syteline（Infor CSI）的数据写入接口表，由常驻同步器
 （另一进程）每分钟提交。接口类型按申请单明细逐行判断：
@@ -580,3 +582,78 @@ def enqueue_return_qty_move(cursor, req, coil_id, remain_length, to_location, us
                 return_id, coil_id, documentnumber,
                 Config.CSI_TO_LOCATION, to_location, remain_length)
     return 1
+
+
+# ====================================================================== #
+#  卷标拆分移库（车间 → 目标库位，默认 STOCK）
+# ====================================================================== #
+def enqueue_split_qty_move(cursor, split_id, coil, split_qty, to_location,
+                           username, now=None):
+    """卷标拆分：写入一条「车间 → 目标库位」的正向移库交易（sl-qty-move）。
+
+    业务背景：卷标领到车间后，因尾数调整 / MRB 料处理 / 品质问题等，把**部分数量**
+    退回仓库（默认 STOCK）。方案 C：不生成新卷标，原卷标扣减，退回量只记流水。
+
+    库位方向（与退料复核一致）：物料实物在车间，故
+      from_location = 卷标自身库位 loc（为 NULL 时回退 Config.CSI_TO_LOCATION 车间库位）
+      to_location   = 界面所选目标库位（默认 STOCK）
+    注意：车间库位（Floor-Core / FLOOR-X0xx）在这里是**合法源库位**，
+    不能套用 is_usable_source_loc（那是仓库发料口径），否则拆分永远拿不到源库位。
+
+    单号规则：SPL{split_id}（例如 SPL12），接口表 documentnumber 列 VARCHAR(12)。
+    traceId：SPL{split_id}-{coil_id}-{uuid12}。
+
+    参数：
+      cursor     - 拆分事务内的游标（不在此提交/回滚）
+      split_id   - kr_coil_split.id（拆分单主键，用于单号与去重）
+      coil       - kr_wire_coil 行（需 coil_id / siteref / part_number / lot_no / unit / loc）
+      split_qty  - 拆分数量（原始单位，如 FT）
+      to_location- 目标库位
+      username   - 操作人（createby）
+      now        - 操作时间
+    返回：写入的 kr_csi_interface.id（失败抛异常，由调用方 rollback）
+    """
+    now = now or datetime.now()
+    coil_id = coil.get('coil_id')
+    siteref = str(coil.get('siteref') or '').strip()
+    warehouse = Config.CSI_WAREHOUSE_MAP.get(siteref)
+    if not warehouse:
+        raise ValueError(f'站点 {siteref or "(空)"} 未配置 CSI 仓库映射，无法写入移库交易')
+
+    from_loc = str(coil.get('loc') or '').strip() or Config.CSI_TO_LOCATION
+    to_loc = str(to_location or '').strip() or 'STOCK'
+    if not from_loc:
+        raise ValueError(f'卷标 {coil_id} 无源库位（loc 为空且未配置 CSI_TO_LOCATION）')
+    if from_loc.upper() == to_loc.upper():
+        raise ValueError(f'卷标 {coil_id} 源库位与目标库位相同（{from_loc}），无需移库')
+
+    documentnumber = f'SPL{split_id}'
+    if len(documentnumber) > MAX_DOC_LEN:
+        raise ValueError(
+            f'移库单号 {documentnumber} 长度 {len(documentnumber)} 位，'
+            f'超过接口上限 {MAX_DOC_LEN} 位（拆分单号过长）'
+        )
+    traceid = f'SPL{split_id}-{coil_id}-{uuid.uuid4().hex[:12]}'
+
+    cursor.execute(
+        "INSERT INTO kr_csi_interface "
+        "(request_id, item_id, coil_id, lot_id, api_name, siteRef, item, lot, quantity, um, job, "
+        " warehouse, from_location, to_location, reasoncode, account, unitcode1, unitcode2, "
+        " documentnumber, line_seq, direction, is_sync, status, retry_count, traceid, "
+        " createdate, createby) "
+        "VALUES (NULL, NULL, %s, NULL, %s, %s, %s, %s, %s, %s, NULL, "
+        " %s, %s, %s, %s, NULL, NULL, NULL, "
+        " %s, 1, 'F', 0, 'PENDING', 0, %s, "
+        " %s, %s)",
+        (
+            coil_id, API_QTY_MOVE, int(siteref), coil.get('part_number'), coil.get('lot_no'),
+            _num(split_qty), coil.get('unit'),
+            warehouse, from_loc, to_loc, Config.CSI_REASON_CODE,
+            documentnumber, traceid, now, username,
+        )
+    )
+    csi_row_id = cursor.lastrowid
+    logger.info('卷标拆分：写入移库交易 split_id=%s coil_id=%s doc=%s %s→%s qty=%s %s',
+                split_id, coil_id, documentnumber, from_loc, to_loc,
+                split_qty, coil.get('unit'))
+    return csi_row_id

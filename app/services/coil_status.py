@@ -9,8 +9,9 @@
 现在把「已耗完」作为真实状态落库，口径统一为：
 
     剩余量(mm) = 期初长度(原始单位) × 换算系数 - 累计消耗(mm)
-    累计消耗口径 = kr_wire_coil_consumption.consume_type IN ('consumption','count_adjust')
-                   （scrap 报废不扣剩余，与既有剩余计算保持一致）
+    累计消耗口径 = kr_wire_coil_consumption.consume_type IN ('consumption','count_adjust','split_out')
+                   （scrap 报废不扣剩余，与既有剩余计算保持一致；
+                    split_out 卷标拆分退回仓库：料确实从车间卷标减掉，计入剩余）
 
   - 剩余 ≤ 0：status → used_up（仅当当前是 in_stock / in_shop / used_up 时）
   - 剩余 > 0 且当前是 used_up：回退 status → in_shop（退料 / 冲销场景）
@@ -30,7 +31,10 @@ USED_UP = 'used_up'
 # 允许本模块在「已耗尽 / 未耗尽」之间切换的状态；其它状态（已出库/报废/盘点中）不动
 SWITCHABLE_STATUSES = ('in_stock', 'in_shop', USED_UP)
 # 计入剩余扣减的消耗类型（scrap 不扣剩余）
-CONSUME_TYPES = ('consumption', 'count_adjust')
+# split_out：卷标拆分（车间 → 仓库 STOCK，拆分出去的量不能再领用），料已离开车间卷标，扣剩余
+CONSUME_TYPES = ('consumption', 'count_adjust', 'split_out')
+# 供 SQL IN (...) 复用的字面量片段，避免各处手写枚举漏掉 split_out
+CONSUME_TYPES_SQL = "('consumption','count_adjust','split_out')"
 
 
 def _factor(unit):
@@ -113,7 +117,7 @@ def _refresh(cursor, coil_id, operator):
 
     cursor.execute(
         "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
-        "WHERE coil_id = %s AND consume_type IN ('consumption','count_adjust')",
+        f"WHERE coil_id = %s AND consume_type IN {CONSUME_TYPES_SQL}",
         (coil_id,)
     )
     used = cursor.fetchone()['used']

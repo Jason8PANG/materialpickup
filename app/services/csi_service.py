@@ -835,6 +835,24 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_stock error item={item}: {e}")
             return None
 
+    def get_locations(self) -> list[str]:
+        """实时库位列表（供卷标拆分的目标库位下拉）。
+
+        数据源 IDO SLItemLocs（物料/库位余额表），只取 Loc 一列并按 QtyOnHand > 0
+        过滤（无库存的库位没必要出现在退回目标里），再去重升序。
+        单次查询量较大（实测 310 约 1400 / 410 约 850 个库位），故不重试、报错即返回空：
+        调用方（GET /api/wire/coil-split/options）失败时降级为 ['STOCK']，不阻断页面。
+        """
+        try:
+            records = self._get_ido("SLItemLocs", properties=["Loc"],
+                                    filter_str="QtyOnHand > 0", retry_on_timeout=False)
+            locs = {(str(r.get("Loc") or "")).strip() for r in records}
+            locs.discard("")
+            return sorted(locs)
+        except Exception as e:
+            logger.warning(f"[CSI] get_locations error siteref={self._siteref}: {e}")
+            return []
+
 
 def parse_job(job_full: str) -> tuple:
     """

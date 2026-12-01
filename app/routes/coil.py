@@ -1256,7 +1256,7 @@ def request_in_stock_coils(request_id):
             cursor.execute(
                 f"SELECT c.coil_id, c.part_number, c.unit, c.coil_length, c.initial_length, "
                 f"COALESCE((SELECT SUM(out_length) FROM kr_wire_coil_consumption k "
-                f"WHERE k.coil_id = c.coil_id AND k.consume_type IN ('consumption','count_adjust')), 0) AS used, "
+                f"WHERE k.coil_id = c.coil_id AND k.consume_type IN ('consumption','count_adjust','split_out')), 0) AS used, "
                 f"EXISTS (SELECT 1 FROM kr_return_item ri WHERE ri.coil_id = c.coil_id) AS is_return "
                 f"FROM kr_wire_coil c "
                 f"WHERE c.status = 'in_stock' AND c.is_deleted = 0 "

@@ -1,0 +1,378 @@
+{% extends "base.html" %}
+{% block title %}卷标拆分 - 物料领取看板{% endblock %}
+{% block content %}
+<div class="row g-3">
+    <div class="col-12 col-xl-5">
+        <div class="card shadow-sm h-100">
+            <div class="card-header bg-white py-3">
+                <h5 class="mb-0">
+                    <i class="fas fa-cut me-2 text-info"></i>
+                    <span data-i18n="wire_split.title">卷标拆分</span>
+                </h5>
+                <div class="small text-muted mt-1" data-i18n="wire_split.hint">
+                    把车间卷标的**部分数量**退回仓库（默认 STOCK）。原卷标扣减，退回的量不再领用（如需再用请重新生成新卷标）。
+                </div>
+            </div>
+            <div class="card-body">
+                <div class="input-group input-group-lg mb-2">
+                    <span class="input-group-text bg-white"><i class="fas fa-barcode"></i></span>
+                    <input type="text" class="form-control" id="coilInput" autocomplete="off"
+                           data-i18n="wire_split.coil_ph" placeholder="扫描或输入卷标ID后回车">
+                    <button class="btn btn-outline-primary" type="button" id="lookupBtn">
+                        <i class="fas fa-search me-1"></i><span data-i18n="wire_split.query">查询</span>
+                    </button>
+                </div>
+                <div id="coilInfo" class="alert alert-light border py-2 small mb-3 d-none"></div>
+
+                <div class="row g-2">
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small mb-1" data-i18n="wire_split.split_qty">拆分数量</label>
+                        <div class="input-group">
+                            <input type="number" class="form-control" id="qtyInput" min="0" step="0.001"
+                                   data-i18n="wire_split.qty_ph" placeholder="拆分数量">
+                            <span class="input-group-text" id="unitText">-</span>
+                        </div>
+                        <div class="form-text small" id="qtyHint"></div>
+                    </div>
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small mb-1" data-i18n="wire_split.reason">拆分原因</label>
+                        <select class="form-select" id="reasonSelect">
+                            <option value="tail_adjust" data-i18n="wire_split.reason_tail_adjust">尾数调整</option>
+                            <option value="mrb" data-i18n="wire_split.reason_mrb">MRB料处理</option>
+                            <option value="quality" data-i18n="wire_split.reason_quality">品质问题</option>
+                            <option value="other" data-i18n="wire_split.reason_other">其他</option>
+                        </select>
+                    </div>
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small mb-1" data-i18n="wire_split.to_location">目标库位</label>
+                        <select class="form-select" id="locSelect">
+                            <option value="STOCK">STOCK</option>
+                        </select>
+                    </div>
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small mb-1" data-i18n="wire_split.reason_text">补充说明</label>
+                        <input type="text" class="form-control" id="remarkInput" maxlength="200"
+                               data-i18n="wire_split.reason_ph" placeholder="可选，拆分补充说明">
+                    </div>
+                </div>
+
+                <div class="d-flex gap-2 mt-3">
+                    <button class="btn btn-primary px-4" id="submitBtn" disabled>
+                        <i class="fas fa-check me-1"></i><span data-i18n="wire_split.submit">确认拆分</span>
+                    </button>
+                    <button class="btn btn-outline-secondary" id="resetBtn">
+                        <i class="fas fa-undo me-1"></i><span data-i18n="wire_split.reset">重置</span>
+                    </button>
+                </div>
+                <div class="alert alert-warning small mt-3 mb-0">
+                    <i class="fas fa-exclamation-triangle me-1"></i>
+                    <span data-i18n="wire_split.warn">
+                        拆分将同时扣减卷标剩余量并生成 CSI 移库过账（车间库位 → 目标库位），退回数量不可再次领用。
+                    </span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-xl-7">
+        <div class="card shadow-sm h-100">
+            <div class="card-header bg-white py-3">
+                <h5 class="mb-0">
+                    <i class="fas fa-history me-2 text-info"></i>
+                    <span data-i18n="wire_split.history">拆分历史</span>
+                </h5>
+            </div>
+            <div class="card-body">
+                <div class="row g-2 mb-3">
+                    <div class="col-6 col-md-3">
+                        <input type="text" class="form-control form-control-sm" id="fCoil"
+                               data-i18n="wire_split.f_coil" placeholder="卷标ID">
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <input type="text" class="form-control form-control-sm" id="fPart"
+                               data-i18n="wire_split.f_part" placeholder="物料">
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <select class="form-select form-select-sm" id="fReason">
+                            <option value="" data-i18n="wire_split.f_reason_all">全部原因</option>
+                            <option value="tail_adjust" data-i18n="wire_split.reason_tail_adjust">尾数调整</option>
+                            <option value="mrb" data-i18n="wire_split.reason_mrb">MRB料处理</option>
+                            <option value="quality" data-i18n="wire_split.reason_quality">品质问题</option>
+                            <option value="other" data-i18n="wire_split.reason_other">其他</option>
+                        </select>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <button class="btn btn-primary btn-sm w-100" id="searchBtn">
+                            <i class="fas fa-search me-1"></i><span data-i18n="wire_split.query">查询</span>
+                        </button>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <input type="date" class="form-control form-control-sm" id="fDateFrom">
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <input type="date" class="form-control form-control-sm" id="fDateTo">
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered table-hover align-middle">
+                        <thead class="table-light">
+                            <tr>
+                                <th data-i18n="wire_split.time">时间</th>
+                                <th data-i18n="wire_split.coil_id">卷标ID</th>
+                                <th data-i18n="wire_split.part">物料</th>
+                                <th class="text-end" data-i18n="wire_split.qty">数量</th>
+                                <th data-i18n="wire_split.reason_col">原因</th>
+                                <th data-i18n="wire_split.to_location">目标库位</th>
+                                <th data-i18n="wire_split.operator">操作人</th>
+                                <th data-i18n="wire_split.csi_status">CSI 状态</th>
+                            </tr>
+                        </thead>
+                        <tbody id="splitBody">
+                            <tr><td colspan="8" class="text-center text-muted py-4" data-i18n="common.loading">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const SPLIT_LOC_DEFAULT = 'STOCK';
+let coilState = null;      // 当前查询到的卷标（含剩余量）
+let locLoaded = false;
+
+function el(id) { return document.getElementById(id); }
+
+function fmtQty(v, unit) {
+    if (v === null || v === undefined || v === '') return '-';
+    const n = Number(v).toFixed(4).replace(/\.?0+$/, '');
+    return unit ? n + ' ' + unit : n;
+}
+
+function esc(v) { return escapeHtml(v == null ? '' : String(v)); }
+
+// ------------------- 下拉选项：CSI 实时库位 -------------------
+function loadOptions() {
+    fetch('/api/wire/coil-split/options')
+        .then(r => r.json())
+        .then(resp => {
+            if (!resp.success) return;
+            const locs = resp.data.locations || [];
+            const sel = el('locSelect');
+            const keep = sel.value || SPLIT_LOC_DEFAULT;
+            sel.innerHTML = locs.map(l =>
+                `<option value="${esc(l)}">${esc(l)}</option>`).join('');
+            sel.value = locs.includes(keep) ? keep : (locs.includes(SPLIT_LOC_DEFAULT) ? SPLIT_LOC_DEFAULT : (locs[0] || SPLIT_LOC_DEFAULT));
+            locLoaded = true;
+        })
+        .catch(() => { locLoaded = true; });
+}
+
+// ------------------- 卷标查询（自动带出） -------------------
+function renderCoilInfo(d) {
+    const canSplit = d.can_split;
+    const badge = d.status === 'in_shop' ? 'bg-warning text-dark'
+        : d.status === 'in_stock' ? 'bg-success' : 'bg-secondary';
+    el('coilInfo').className = 'alert py-2 small mb-3 ' + (canSplit ? 'alert-light border' : 'alert-danger');
+    el('coilInfo').innerHTML = `
+        <div class="row g-1">
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.part')}：</span><b>${esc(d.part_number || '-')}</b></div>
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.lot')}：</span><b>${esc(d.lot_no || '-')}</b></div>
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.unit')}：</span><b>${esc(d.unit || '-')}</b></div>
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.status')}：</span>
+                <span class="badge ${badge}">${esc(d.status_label || d.status || '-')}</span></div>
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.loc')}：</span><b>${esc(d.loc || '-')}</b></div>
+            <div class="col-6 col-md-4"><span class="text-muted">${__('wire_split.remain')}：</span>
+                <b class="text-primary">${fmtQty(d.remain_orig, d.unit)}</b>
+                <span class="text-muted">(${fmtQty(d.remain_mm, 'mm')})</span></div>
+        </div>
+        ${canSplit ? '' : `<div class="mt-1 text-danger">${__('wire_split.not_splittable')}</div>`}`;
+    el('coilInfo').classList.remove('d-none');
+    el('unitText').textContent = d.unit || '-';
+    el('submitBtn').disabled = !canSplit;
+    updateQtyHint();
+}
+
+function lookupCoil() {
+    const coilId = el('coilInput').value.trim();
+    coilState = null;
+    el('submitBtn').disabled = true;
+    if (!coilId) {
+        el('coilInfo').classList.add('d-none');
+        el('unitText').textContent = '-';
+        el('qtyHint').textContent = '';
+        return;
+    }
+    fetch('/api/wire/coil-split/lookup/' + encodeURIComponent(coilId))
+        .then(r => r.json().then(j => ({ ok: r.ok, j })))
+        .then(({ ok, j }) => {
+            if (!ok || !j.success) {
+                el('coilInfo').className = 'alert alert-danger py-2 small mb-3';
+                el('coilInfo').textContent = j.message || __('wire_split.not_found');
+                el('coilInfo').classList.remove('d-none');
+                el('unitText').textContent = '-';
+                return;
+            }
+            coilState = j.data;
+            renderCoilInfo(j.data);
+        })
+        .catch(() => {
+            el('coilInfo').className = 'alert alert-danger py-2 small mb-3';
+            el('coilInfo').textContent = __('wire_split.load_fail');
+            el('coilInfo').classList.remove('d-none');
+        });
+}
+
+function updateQtyHint() {
+    const hint = el('qtyHint');
+    if (!coilState) { hint.textContent = ''; return; }
+    const remain = Number(coilState.remain_orig || 0);
+    const qty = Number(el('qtyInput').value || 0);
+    const unit = coilState.unit || '';
+    hint.className = 'form-text small';
+    if (!qty) {
+        hint.textContent = `${__('wire_split.remain')} ${fmtQty(remain, unit)}`;
+        return;
+    }
+    if (qty > remain + 0.001) {
+        hint.className = 'form-text small text-danger';
+        hint.textContent = `${__('wire_split.qty_exceeds')} ${fmtQty(remain, unit)}`;
+    } else {
+        hint.className = 'form-text small text-success';
+        hint.textContent = `${__('wire_split.remain_after')} ${fmtQty(remain - qty, unit)}`;
+    }
+}
+
+// ------------------- 提交拆分 -------------------
+function submitSplit() {
+    const coilId = el('coilInput').value.trim();
+    if (!coilId) { showToast('warning', __('wire_split.coil_required')); return; }
+    const qty = Number(el('qtyInput').value || 0);
+    if (!(qty > 0)) { showToast('warning', __('wire_split.qty_required')); return; }
+    if (coilState && qty > Number(coilState.remain_orig || 0) + 0.001) {
+        showToast('error', `${__('wire_split.qty_exceeds')} ${fmtQty(coilState.remain_orig, coilState.unit)}`);
+        return;
+    }
+    const reason = el('reasonSelect').value;
+    if (!reason) { showToast('warning', __('wire_split.reason_required')); return; }
+    const payload = {
+        coil_id: coilId,
+        split_qty: qty,
+        reason_code: reason,
+        reason_text: el('remarkInput').value.trim() || null,
+        to_location: el('locSelect').value || SPLIT_LOC_DEFAULT
+    };
+    const ok = confirm(__('wire_split.confirm'));
+    if (!ok) return;
+    showLoading();
+    fetch('/api/wire/coil-split', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    })
+        .then(r => r.json().then(j => ({ ok: r.ok, j })))
+        .then(({ ok, j }) => {
+            hideLoading();
+            if (!ok || !j.success) {
+                showToast('error', j.message || __('wire_split.fail'));
+                return;
+            }
+            showToast('success', j.message || __('wire_split.success'));
+            el('qtyInput').value = '';
+            el('remarkInput').value = '';
+            lookupCoil();
+            loadList();
+        })
+        .catch(e => { hideLoading(); showToast('error', __('wire_split.fail') + '：' + e.message); });
+}
+
+// ------------------- 历史列表 -------------------
+function buildQuery() {
+    const p = new URLSearchParams();
+    if (el('fCoil').value.trim()) p.set('coil_id', el('fCoil').value.trim());
+    if (el('fPart').value.trim()) p.set('part_number', el('fPart').value.trim());
+    if (el('fReason').value) p.set('reason_code', el('fReason').value);
+    if (el('fDateFrom').value) p.set('date_from', el('fDateFrom').value);
+    if (el('fDateTo').value) p.set('date_to', el('fDateTo').value);
+    return p.toString();
+}
+
+const CSI_STATUS_LABEL = {
+    PENDING: ['待提交', 'Pending', 'secondary'],
+    QUEUED: ['排队中', 'Queued', 'info'],
+    SUBMITTING: ['提交中', 'Submitting', 'info'],
+    SUCCESS: ['已过账', 'Posted', 'success'],
+    FAILED_MANUAL: ['失败转人工', 'Failed', 'danger'],
+    CANCELLED: ['已取消', 'Cancelled', 'secondary'],
+    REVERSED: ['已反向', 'Reversed', 'warning']
+};
+
+function csiBadge(status) {
+    if (!status) return '<span class="text-muted">-</span>';
+    const meta = CSI_STATUS_LABEL[status] || [status, status, 'secondary'];
+    const text = getLang() === 'en' ? meta[1] : meta[0];
+    const cls = meta[2] === 'warning' ? 'bg-warning text-dark' : 'bg-' + meta[2];
+    return `<span class="badge ${cls}">${esc(text)}</span>`;
+}
+
+function loadList() {
+    fetch('/api/wire/coil-split?' + buildQuery())
+        .then(r => r.json())
+        .then(resp => {
+            const tb = el('splitBody');
+            if (!resp.success) {
+                tb.innerHTML = `<tr><td colspan="8" class="text-center text-danger">${esc(resp.message)}</td></tr>`;
+                return;
+            }
+            if (!resp.data.length) {
+                tb.innerHTML = `<tr><td colspan="8" class="text-center text-muted">${__('wire_split.no_data')}</td></tr>`;
+                return;
+            }
+            tb.innerHTML = resp.data.map(s => `<tr>
+                <td class="text-nowrap">${esc((s.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+                <td>${esc(s.coil_id)}</td>
+                <td>${esc(s.part_number)}<div class="small text-muted">${esc(s.lot_no || '')}</div></td>
+                <td class="text-end">${fmtQty(s.split_qty, s.unit)}<div class="small text-muted">${fmtQty(s.split_mm, 'mm')}</div></td>
+                <td>${esc(s.reason_label || s.reason_code)}${s.reason_text ? `<div class="small text-muted">${esc(s.reason_text)}</div>` : ''}</td>
+                <td>${esc(s.to_location)}<div class="small text-muted">${esc(s.from_location || '-')}</div></td>
+                <td>${esc(s.operator)}</td>
+                <td>${csiBadge(s.csi_status)}${s.csi_status === 'FAILED_MANUAL' && s.csi_error ? `<div class="small text-danger">${esc(s.csi_error)}</div>` : ''}</td>
+            </tr>`).join('');
+        })
+        .catch(() => {
+            el('splitBody').innerHTML = `<tr><td colspan="8" class="text-center text-danger">${__('wire_split.load_fail')}</td></tr>`;
+        });
+}
+
+function resetForm() {
+    el('coilInput').value = '';
+    el('qtyInput').value = '';
+    el('remarkInput').value = '';
+    el('reasonSelect').selectedIndex = 0;
+    el('coilInfo').classList.add('d-none');
+    el('qtyHint').textContent = '';
+    el('unitText').textContent = '-';
+    el('submitBtn').disabled = true;
+    coilState = null;
+    if (locLoaded) el('locSelect').value = SPLIT_LOC_DEFAULT;
+}
+
+document.getElementById('lookupBtn').addEventListener('click', lookupCoil);
+document.getElementById('coilInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); lookupCoil(); }
+});
+document.getElementById('coilInput').addEventListener('blur', lookupCoil);
+document.getElementById('qtyInput').addEventListener('input', updateQtyHint);
+document.getElementById('submitBtn').addEventListener('click', submitSplit);
+document.getElementById('resetBtn').addEventListener('click', resetForm);
+document.getElementById('searchBtn').addEventListener('click', loadList);
+
+document.addEventListener('DOMContentLoaded', function () {
+    loadOptions();
+    loadList();
+    if (el('coilInput').value.trim()) lookupCoil();
+});
+</script>
+{% endblock %}
