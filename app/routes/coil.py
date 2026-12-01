@@ -2040,7 +2040,7 @@ def create_consumption(request_id):
                 #   基准取 initial_length（初始长度）：coil_length 会被退料流程回写成剩余长度，
                 #   直接用它会把上限压到「已用完的剩余量」上，导致合法出库被误判超发。
                 #   注意：此处 consume_type='issue' 是「出库累计防超发」专用口径（同卷多次出库累计 ≤ 卷长），
-                #   与剩余扣减口径（consumption+count_adjust）不同，请勿改动下方 SQL。
+                #   与剩余扣减口径（consumption+count_adjust+split_out）不同，请勿改动下方 SQL。
                 total_length = get_base_length(coil)
                 factor = Config.UNIT_CONVERT_FACTOR.get(unit.upper()) if unit else None
                 cursor.execute(

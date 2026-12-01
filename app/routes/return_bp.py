@@ -8,7 +8,7 @@
   3. 仓库驳回 → POST /api/returns/<id>/reject
 
 剩余长度 = 卷标原始长度(coil_length) - 已消耗长度(consumption 表 out_length 汇总，
-口径 = consumption 剪线消耗 + count_adjust 盘点调整；issue 出库 / scrap 报废不计入)
+口径 = consumption 剪线消耗 + count_adjust 盘点调整 + split_out 卷标拆分；issue 出库 / scrap 报废不计入)
 """
 import logging
 import re
@@ -130,7 +130,7 @@ def _coil_remain_length(cur, coil_id: str):
     初始长度(initial_length，优先；历史行为 coil_length) × 换算系数 - 已消耗(mm) → 原始单位。
     消耗表 out_length 固定为 mm（剪线/盘点/出库/报废登记），卷长存原始单位，
     相减前必须换算，否则单位不一致导致剩余为负、误判不可退料。
-    剩余扣减口径统一为 consumption+count_adjust（剪线消耗+盘点库存调整）；
+    剩余扣减口径统一为 consumption+count_adjust+split_out（剪线消耗+盘点库存调整+卷标拆分退回）；
     issue（出库登记）、scrap（报废）不计入剩余扣减。
 
     基准取 initial_length：coil_length 在退料确认时会被回写为剩余长度，

@@ -88,7 +88,7 @@
 - 长度口径（重要）：`kr_wire_coil.coil_length` 存**原始单位**（M/FT/CM/IN，由 CSI 取物料单位）；消耗表 `out_length` 固定存 **mm**。换算系数 `Config.UNIT_CONVERT_FACTOR`：M=1000、FT=304.8、CM=10、IN=25.4。公式：`converted_length(mm) = 录入长度 ÷ 系数`；剩余长度回写时 `mm ÷ 系数 → 原始单位`。单位未收录时按接口降级（警告或阻断见具体规则）。
 - **换算取整（重要）**：mm → 目标单位时，**FT 使用 ceil 向上进位保留 3 位小数**（不是四舍五入），因为 CSI 数量只接受 3 位小数、且换算结果不能小于真实值；M/CM/IN 仍为四舍五入 4 位。实现见 `app/services/unit_convert.py`（`CEIL_UNITS=('FT',)`）。**注意**：必须走 `Decimal` 量化，直接 `math.ceil(raw*1000)/1000` 会被浮点误差坑（如 `304.8/304.8` 得 `1.0000000000000002` → 误进成 `1.001`）。
 - **取"剩余可用量"用 `suggest_qty` / `remain_orig`，不要用 `coil_length`**：`coil_length` 是登记长度，退料复核时会回写成剩余值、历史上也可能被人为修改，语义不稳定；`initial_length` 才是稳定的期初值。真实剩余 = `initial_length − 累计消耗(mm)÷系数`，接口已直接给出（见 12.1）。
-- **剩余扣减口径**：`consume_type IN ('consumption','count_adjust')`（剪线消耗+盘点调整）参与剩余计算；`issue`（出库登记）、`scrap`（报废）**不扣减剩余**，但 `issue` 有自己独立的「累计出库 ≤ 卷长」防超发校验口径。
+- **剩余扣减口径**：`consume_type IN ('consumption','count_adjust','split_out')`（剪线消耗+盘点调整+卷标拆分退回）参与剩余计算；`issue`（出库登记）、`scrap`（报废）**不扣减剩余**，但 `issue` 有自己独立的「累计出库 ≤ 卷长」防超发校验口径。
 - 盘点锁定：卷标在状态 `counting` 的盘点单中时，禁止消耗登记/报废/退料/出库登记（各接口 400 拒绝）。
 
 ---
@@ -456,7 +456,7 @@
 ## 7. 退料（return_bp.py · 10 接口）
 
 流程：生产（requester/warehouse/admin）扫码创建退料单（`request_type='return'`、`status='pending_return'`）→ 仓库确认（逐卷 `in_shop→in_stock` 并回写剩余长度）→ 申请人签字（`confirmed→completed`）；另有手机端复核通道与明细维护。
-**剩余长度** = `coil_length(原始单位) − 消耗(mm)÷系数`；扣减口径 = `consumption + count_adjust`（剪线消耗+盘点调整），`issue/scrap` 不计入。
+**剩余长度** = `coil_length(原始单位) − 消耗(mm)÷系数`；扣减口径 = `consumption + count_adjust + split_out`（剪线消耗+盘点调整+卷标拆分退回），`issue/scrap` 不计入。
 **退料选卷按当前站过滤**：创建退料单只接受本站 `in_shop` 卷标。
 
 ### 7.1 创建退料单
@@ -709,7 +709,7 @@
 - 权限：登录即可。
 - query：`coil_id`/`part_number`/`lot_no`(LIKE)、`status`（物理状态精确；特殊值 `finished`=剩余≤0 派生筛选；`counting`=在活跃盘点中）、`siteref`、`date_from`/`date_to`（创建日期）。
 - 站点：`get_site_filter` 过滤；上限 500 条，按 `id DESC`。
-- 响应 `data[]`：卷标全字段 + `used_mm`(consumption+count_adjust 口径) + `status_label` + `remain_mm`/`remain_orig`（系数换算；单位未知为 null）。
+- 响应 `data[]`：卷标全字段 + `used_mm`(consumption+count_adjust+split_out 口径) + `status_label` + `remain_mm`/`remain_orig`（系数换算；单位未知为 null）。
 
 ### 11.7 卷标 CSV 导出
 `GET /api/wire/coils/export`
@@ -752,7 +752,7 @@
 - 权限：登录即可。
 - 请求体：`coil_ids[]`（1~200）、`note`。
 - 前置：卷标存在未删；**仅 `in_shop`（线边仓）卷可盘点**，含非 `in_shop` → 400 列出卷号。
-- 逻辑：盘点单号 `INV YYYYMMDD + 3位`（当天计数+1）；主表 `siteref = 创建人当前站 or '410'`、`status='pending'`、`created_by`；明细快照 `original_qty/used_mm/remain_mm`（remain_mm = 卷长×系数 − consumption+count_adjust 消耗，单位 mm）。
+- 逻辑：盘点单号 `INV YYYYMMDD + 3位`（当天计数+1）；主表 `siteref = 创建人当前站 or '410'`、`status='pending'`、`created_by`；明细快照 `original_qty/used_mm/remain_mm`（remain_mm = 卷长×系数 − consumption+count_adjust+split_out 消耗，单位 mm）。
 - 响应：`{"success":true,"message","id"}`。
 
 ### 11.13 盘点单详情
@@ -799,7 +799,7 @@
 ### 12.1 卷标查询（含剩余）
 `GET /api/external/coils/<coil_id>`
 - X-Site-Ref 必需。卷不存在/跨站 404「卷标不存在」。
-- 响应 `data`：`coil_id/part_number/lot_no/unit/coil_length/status/status_label/siteref/request_id` + `counting`（活跃盘点中）+ `used_mm`（consumption+count_adjust 口径）+ `remain_mm`、`remain_orig`（换算；单位未知为 null）+ **`suggest_qty`**（建议作为移库/发料数量的剩余量，与 `remain_orig` 同值，语义更明确）。`status_label` 盘点中时显示「盘点中」。
+- 响应 `data`：`coil_id/part_number/lot_no/unit/coil_length/status/status_label/siteref/request_id` + `counting`（活跃盘点中）+ `used_mm`（consumption+count_adjust+split_out 口径）+ `remain_mm`、`remain_orig`（换算；单位未知为 null）+ **`suggest_qty`**（建议作为移库/发料数量的剩余量，与 `remain_orig` 同值，语义更明确）。`status_label` 盘点中时显示「盘点中」。
 - **长度字段口径（重要）**：`coil_length` / `initial_length` 是**登记长度，不随消耗变化**（`coil_length` 在退料复核后会回写成剩余值，历史上也可能被人工改过，不可靠）；要取"还能发多少"请一律用 **`suggest_qty`**（或等价的 `remain_orig`），不要用 `coil_length`。见 1.7。
 
 ### 12.2 消耗登记（剪线消耗，stage=complete）
@@ -807,7 +807,7 @@
 - X-Site-Ref 必需（可从 body `site` 取）。必填：`coil_id`、`part_number`。
 - 数量：`shear_qty`(>0)、`actual_shear_length`(>0,mm)、`scrap_length_actual`(≥0,mm 可省)。`out_length = qty×实际长度 + 报废`。
 - 其余字段：`job_order`、`job_part_number`、`cut_length_mm`、`length_tolerance`、`shear_equipment`、`shear_device_no`、`actual_shear_equipment`、`operator`(默认 unknown)、`checker`、`is_manual`、`remark`。
-- 前置校验：卷存在且站点匹配；**卷状态必须 `in_shop`**（否则 400「卷标ID的状态不正确」）；**盘点锁定** 400；`out_length+累计(consumption+count_adjust) ≤ 卷长mm`（超 → 400「消耗超限…」）。
+- 前置校验：卷存在且站点匹配；**卷状态必须 `in_shop`**（否则 400「卷标ID的状态不正确」）；**盘点锁定** 400；`out_length+累计(consumption+count_adjust+split_out) ≤ 卷长mm`（超 → 400「消耗超限…」）。
 - 落库：`consume_type='consumption'`、`stage='complete'`、`converted_length/unit` 服务端换算、冗余 `siteref`。
 - 响应：`id`、`consume_type`、`out_length`、`converted_length`、`converted_unit`、`remaining_mm`。
 

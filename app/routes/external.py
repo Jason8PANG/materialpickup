@@ -403,7 +403,7 @@ def ext_create_scrap():
             cur.close()
             return jsonify({'success': False, 'error': f'卷标 {coil_id} 正在盘点中（已锁定），不允许报废'}), 400
         factor = _factor(coil.get('unit'))
-        # 剩余扣减口径 consumption+count_adjust；报废(scrap)本身不入 used，
+        # 剩余扣减口径 consumption+count_adjust+split_out；报废(scrap)本身不入 used，
         # 但校验用「本次 scrap + used ≤ total_mm」判断本次报废是否超剩余
         cur.execute(
             "SELECT COALESCE(SUM(out_length), 0) AS used FROM kr_wire_coil_consumption "
