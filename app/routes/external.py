@@ -1301,18 +1301,24 @@ def _enqueue_job_issue_for_consumption(cur, *, site, coil, part_number, job_orde
 
 @external_bp.route('/api/external/job-issue', methods=['POST'])
 def ext_create_job_issue():
-    """外部系统提交工单发料：写入 kr_csi_interface，由同步器提交 sl-job-issue。
+    """外部系统提交工单发料：按 Floor-Core 批次自动分配后写入 kr_csi_interface。
 
     鉴权：X-API-Key + X-Site-Ref（310/410，复用 _resolve_site）。
     入参 JSON：job/item/unit/submitter 必填，quantity 必须为数字且 > 0，
-              lot 可选（非 lot 跟踪物料可不传，落库为 NULL），
               documentNumber 可选（≤12 位；为空取工单号前 12 位）。
+              **lot 一律忽略**：批次由系统按 Floor-Core 库存自动分配（仅「是否批号跟踪未知」
+              时才兜底沿用调用方传的 lot，避免查不到物料主档时把真实批次清掉）。
+
+    分配规则（详见 app/services/job_issue_alloc.py）：
+      - 非批号跟踪物料 → lot=NULL，单行入队（现状不变）；
+      - 批号跟踪物料 → 取该物料 Floor-Core 库位（库位名含 floor）的批次，
+        按 CreateDate 升序依次扣减，一个批次一条接口行（documentnumber 直接用工单号，
+        line_seq 区分）；全部批次用尽仍不足时，缺口单独一条 lot=NULL 行（注定 CSI 失败），
+        等仓库转移库存后点「重发」。
+    幂等：同 站点+job+item 在 5 分钟内已「成功入队」（allocated/partial/succeeded）→
+          200 duplicated，不重复入队；失败记录不挡，允许立即重试。人工重发不受此限制。
     落库：warehouse 按站点映射（Config.CSI_WAREHOUSE_MAP），
           to_location 固定 Config.CSI_TO_LOCATION（同步器作为 location 提交）。
-    幂等：同 (站点, documentNumber, job, item, lot) 已有生效记录 → 200 duplicated，不重复入队；
-          lot 为空时按 NULL 与空串等价比较（COALESCE），空 lot 的重复提交同样识别为 duplicated。
-    批号跟踪：入队前查 CSI SLItems.LotTracked，非批号跟踪物料（0/null）即使传了 lot 也强制清空为 NULL；
-          CSI 查询失败时保留原 lot 照常入队（宁可信物料有批次，不可误清真实批次）。
     """
     err = _check_api_key()
     if err:
@@ -1357,67 +1363,70 @@ def ext_create_job_issue():
         doc_no = job[:MAX_DOC_LEN]
 
     now = datetime.now()
-    traceid = _job_issue_traceid(job, item)
-    active_ph = ','.join(['%s'] * len(JOB_ISSUE_ACTIVE_STATUS))
+    # 外部传入的 lot 一律忽略（规则 1）：批次由 Floor-Core 自动分配。
+    # 唯一例外见 job_issue_alloc.enqueue_request 的 tracked=None 分支（CSI 查不到物料主档）。
+    caller_lot = lot or None
 
-    # 非批号跟踪物料不允许带 lot：CSI sl-job-issue 对这类物料传批次会被拒。
-    # 只在明确 False（LotTracked=0/null）时清空；None（查询失败/查无物料）保持原 lot，
-    # 绝不能因查不到就把真实批次清掉。
-    if lot:
-        from app.services.csi_service import CSIClient
-        tracked = CSIClient(site).is_lot_tracked(item)
-        if tracked is False:
-            logger.info('job-issue 清空 lot：item=%s 非批号跟踪（LotTracked=0/null），原 lot=%s', item, lot)
-            lot = None
-        elif tracked is None:
-            logger.warning('job-issue 无法确认 item=%s 是否批号跟踪（CSI 查询失败），保留原 lot=%s 照常入队',
-                           item, lot)
+    from app.services import job_issue_alloc as alloc
+    from app.services.csi_service import CSIClient
 
     try:
+        site_client = CSIClient(site)
+        tracked = site_client.is_lot_tracked(item)
+        if tracked is None:
+            logger.warning('job-issue 无法确认 item=%s 是否批号跟踪（CSI 查询失败），'
+                           '退化为单行入队（lot=%s）', item, caller_lot)
+
         with get_db_connection() as db:
             cur = db.cursor()
-            cur.execute(
-                "SELECT id FROM kr_csi_interface "
-                "WHERE api_name = %s AND siteRef = %s AND documentnumber = %s "
-                "  AND job = %s AND item = %s AND COALESCE(lot, '') = COALESCE(%s, '') "
-                f"  AND (is_sync IN (0, 1) OR status IN ({active_ph})) "
-                "ORDER BY id DESC LIMIT 1",
-                (JOB_ISSUE_API, int(site), doc_no, job, item, lot or None)
-                + JOB_ISSUE_ACTIVE_STATUS
-            )
-            existing = cur.fetchone()
-            if existing:
+            # 5 分钟防重复窗口：失败/缺料批次不算，允许立即重试
+            recent_id = alloc.find_recent_batch(cur, site, job, item, minutes=5)
+            if recent_id:
                 cur.close()
                 return jsonify({
                     'success': True,
                     'duplicated': True,
-                    'id': existing['id'],
-                    'message': '已存在相同发料记录，未重复入队',
+                    'id': recent_id,
+                    'batch_id': recent_id,
+                    'message': '5 分钟内已提交过同工单同物料，请勿重复提交',
                 }), 200
 
-            cur.execute(
-                "INSERT INTO kr_csi_interface "
-                "(api_name, siteRef, item, lot, quantity, um, job, warehouse, from_location, to_location, "
-                " reasoncode, account, unitcode1, unitcode2, documentnumber, line_seq, direction, "
-                " is_sync, status, retry_count, traceid, request_id, item_id, coil_id, lot_id, "
-                " createdate, createby) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, "
-                " NULL, NULL, NULL, NULL, %s, NULL, 'F', 0, 'PENDING', 0, %s, "
-                " NULL, NULL, NULL, NULL, %s, %s)",
-                (JOB_ISSUE_API, int(site), item, lot or None, quantity, unit, job, warehouse,
-                 Config.CSI_TO_LOCATION, doc_no, traceid, now, submitter)
+            result = alloc.enqueue_request(
+                cur, site=site, job=job, item=item, requested_qty=quantity,
+                unit=unit, submitter=submitter, documentnumber=doc_no,
+                warehouse=warehouse, tracked=tracked, fallback_lot=caller_lot,
+                raw_request=b, now=now, client=site_client,
             )
-            new_id = cur.lastrowid
+            if result is None:
+                db.rollback()
+                cur.close()
+                return jsonify({
+                    'success': False,
+                    'message': 'CSI 批次库存查询失败，请稍后重试（未入队，未占用防重窗口）',
+                }), 503
             db.commit()
             cur.close()
     except Exception as e:
+        logger.exception('job-issue 入队失败 job=%s item=%s', job, item)
         return jsonify({'success': False, 'message': f'写入 CSI 接口表失败: {e}'}), 500
 
+    shortage = result['shortage_qty']
+    message = '已入队'
+    if shortage:
+        message = (f"已入队（已分配 {alloc._fmt_qty(result['allocated_qty'])} {unit}，"
+                   f"缺口 {alloc._fmt_qty(shortage)} {unit} 待仓库转移库存）")
     return jsonify({
         'success': True,
-        'id': new_id,
+        'id': result['line_ids'][0] if result['line_ids'] else None,
+        'ids': result['line_ids'],
+        'batch_id': result['batch_id'],
         'documentnumber': doc_no,
-        'message': '已入队',
+        'requested_qty': alloc._fmt_qty(quantity),
+        'allocated_qty': result['allocated_qty'],
+        'shortage_qty': shortage,
+        'line_count': result['line_count'],
+        'status': result['status'],
+        'message': message,
     }), 201
 
 

@@ -174,7 +174,7 @@ SELECT_COLUMNS = (
     'ci.is_sync, ci.status, ci.traceid, '
     'ci.errormessage, ci.createdate, ci.createby, ci.updatedate, ci.updateby, '
     'ci.request_id, ci.item_id, ci.coil_id, ci.lot_id, ci.retry_count, ci.submitted_at, '
-    'ci.last_poll_at'
+    'ci.last_poll_at, ci.batch_id'
 )
 
 # 列表专用附加列：LEFT JOIN 申请单主表，带出申请单真实站点与软删状态。
@@ -183,6 +183,15 @@ SELECT_COLUMNS = (
 # 仅列表接口使用；导出仍走 SELECT_COLUMNS，导出列结构与表头不变。
 LIST_EXTRA_COLUMNS = (
     ', r.id AS req_found_id, r.siteref AS req_siteref, r.is_deleted AS req_deleted'
+    ', b.id AS batch_found_id, b.requested_qty AS batch_requested_qty'
+    ', b.allocated_qty AS batch_allocated_qty, b.shortage_qty AS batch_shortage_qty'
+    ', b.status AS batch_status, b.line_count AS batch_line_count'
+)
+
+# 列表页 LEFT JOIN：申请单（详情跳转）+ 工单发料批次头（同一 batch_id 的多行折叠成一组）
+LIST_JOINS = (
+    'LEFT JOIN kr_material_request r ON r.id = ci.request_id '
+    'LEFT JOIN kr_job_issue_batch b ON b.id = ci.batch_id '
 )
 
 DIRECTION_LABELS = {'F': '正向', 'B': '反向'}
@@ -234,6 +243,13 @@ def _to_dict(row):
     qty = d.get('quantity')
     if isinstance(qty, Decimal):
         d['quantity'] = float(qty)
+    # 批次头（kr_job_issue_batch）字段：Decimal 不能直接 jsonify，统一转 float/int
+    for key in ('batch_requested_qty', 'batch_allocated_qty', 'batch_shortage_qty'):
+        if isinstance(d.get(key), Decimal):
+            d[key] = float(d[key])
+    for key in ('batch_found_id', 'batch_line_count', 'batch_id'):
+        if d.get(key) is not None:
+            d[key] = int(d[key])
     for key in ('createdate', 'updatedate', 'submitted_at', 'last_poll_at'):
         val = d.get(key)
         if isinstance(val, datetime):
@@ -262,7 +278,7 @@ def api_list():
         cur = db.cursor()
         cur.execute(
             f"SELECT {SELECT_COLUMNS}{LIST_EXTRA_COLUMNS} FROM kr_csi_interface ci "
-            f"LEFT JOIN kr_material_request r ON r.id = ci.request_id "
+            f"{LIST_JOINS}"
             f"WHERE {where} ORDER BY ci.createdate DESC, ci.id DESC "
             f"LIMIT %s OFFSET %s",
             params + [size, offset]
@@ -302,7 +318,7 @@ def _empty_stats():
     """与 csi_sync_worker.run_once 同构的统计字典（_process_row/_fail 会累加）"""
     return {'scanned': 0, 'claimed': 0, 'success': 0, 'queued': 0, 'retried': 0,
             'manual': 0, 'transient': 0, 'skipped': 0, 'noop': 0, 'errors': 0,
-            'floor_aligned': 0, 'batch_aligned': 0}
+            'floor_aligned': 0, 'batch_aligned': 0, 'lock_skipped': 0}
 
 
 def _fetch_row(conn, row_id):
@@ -329,6 +345,73 @@ def _check_site_scope(user, row):
 def _resend_data(row_id, trace, api_name, status, message, error):
     return {'row_id': row_id, 'traceid': trace, 'status': status,
             'api_name': api_name, 'message': message, 'error': error}
+
+
+def _resend_batch(conn, row, operator, audit):
+    """工单发料批次整批重发（仓库补料后使用，**不受 5 分钟防重窗口限制**）。
+
+    1. 删掉该批次下所有「未成功」的行（SUCCESS/SUCCEEDED/REVERSED 保留）；
+    2. 实时重查 Floor-Core 批次，按 CreateDate 升序重新分配；
+    3. 新行 id 自然递增 → 排到队列末尾，等同步器下一轮提交；
+    4. 刷新批次头的 allocated_qty / shortage_qty / line_count / status。
+    """
+    from app.services import job_issue_alloc as alloc
+    from app.services.csi_service import CSIClient
+
+    batch_id = int(row['batch_id'])
+    batch = alloc.fetch_batch(conn, batch_id)
+    if not batch:
+        message = f'批次 #{batch_id} 不存在，无法按批次重发'
+        audit('fail', '', {'message': message, 'stage': 'batch_missing'})
+        return jsonify({'success': False, 'message': message}), 404
+
+    cur = conn.cursor()
+    try:
+        result = alloc.reallocate_batch(
+            cur, batch, client=CSIClient(str(batch.get('siteref') or '')))
+        if result.get('error'):
+            conn.rollback()
+            message = result['error']
+            audit('fail', '', {'message': message, 'stage': 'batch_reallocate',
+                               'batch_id': batch_id})
+            return jsonify({'success': False, 'message': message,
+                            'data': {'batch_id': batch_id, 'deleted': 0}}), 503
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.exception('CSI 重发：批次重算异常 batch=%s: %s', batch_id, e)
+        message = f'批次重算失败：{e}'[:sync_worker.MAX_ERR_LEN]
+        audit('fail', '', {'message': message, 'stage': 'batch_exception',
+                           'batch_id': batch_id})
+        return jsonify({'success': False, 'message': message,
+                        'data': {'batch_id': batch_id}}), 500
+    finally:
+        cur.close()
+
+    shortage = result['shortage_qty']
+    message = (f"已重新分配 {result['line_count']} 条"
+               f"（已分配 {alloc._fmt_qty(result['allocated_qty'])}，"
+               f"缺口 {alloc._fmt_qty(shortage)}），删除旧行 {result['deleted']} 条，已排到队列末尾")
+    logger.info('CSI 重发：批次 %s 重算完成 deleted=%s lines=%s allocated=%s shortage=%s 操作人=%s',
+                batch_id, result['deleted'], result['line_count'],
+                result['allocated_qty'], shortage, operator)
+    audit('ok', '', {'batch_id': batch_id, 'stage': 'batch_reallocate',
+                     'deleted': result['deleted'], 'line_count': result['line_count'],
+                     'allocated_qty': result['allocated_qty'], 'shortage_qty': shortage,
+                     'new_ids': result['line_ids']})
+    return jsonify({
+        'success': True,
+        'message': message,
+        'data': {
+            'batch_id': batch_id,
+            'deleted': result['deleted'],
+            'line_count': result['line_count'],
+            'allocated_qty': result['allocated_qty'],
+            'shortage_qty': shortage,
+            'status': result['status'],
+            'new_ids': result['line_ids'],
+        },
+    }), 200
 
 
 @csi_interface_bp.route('/api/csi-interface/<int:row_id>/resend', methods=['POST'])
@@ -386,6 +469,11 @@ def api_resend(row_id):
                              target_type='csi_interface', target_id=row_id,
                              target_key=audit_key, operator=operator,
                              result=audit_result, detail=detail)
+
+        # sl-job-issue 批次行重发：整批重算
+        # （删掉该批次下所有未成功的行 → 实时重查 Floor-Core → 重新分配，新行排到队列末尾）
+        if row.get('batch_id') and api_name == sync_worker.API_JOB_ISSUE:
+            return _resend_batch(conn, row, operator, _audit_resend)
 
         trace = sync_worker._retry_trace_id(row)
         # 原子重置（CAS）：同一行并发重发时只有一个能抢到，避免同一笔发料提交两次

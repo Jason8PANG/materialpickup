@@ -54,6 +54,7 @@ from app.services.csi_floor_align import (
 )
 from app.services.csi_service import BF_MSG_CLEARED, CSIClient
 from app.services.email_service import send_email
+from app.services.job_issue_alloc import aggregate_floor_batches
 from app.services.operation_log import log_operation
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,33 @@ class _Repo:
         except Exception:
             self.conn.rollback()
             raise
+        finally:
+            cur.close()
+
+    def try_lock(self, name, timeout=30):
+        """MySQL 命名锁（GET_LOCK）——生产 gunicorn -w 4，进程内锁无效。
+
+        只用于 sl-job-issue 的「同站点 + 同物料串行」：避免同 lot 并发扣减出现负库存。
+        锁随连接持有；连接断开（进程崩溃）由 MySQL 自动释放。
+        拿不到返回 False（调用方本轮跳过该组，下一轮再试）。
+        """
+        cur = self._cursor()
+        try:
+            cur.execute("SELECT GET_LOCK(%s, %s) AS got", (name, int(timeout)))
+            rec = cur.fetchone()
+            got = rec.get('got') if isinstance(rec, dict) else (rec[0] if rec else None)
+            return got == 1
+        finally:
+            cur.close()
+
+    def release_lock(self, name):
+        """释放 GET_LOCK 命名锁（异常只记日志，锁最终随连接释放）"""
+        cur = self._cursor()
+        try:
+            cur.execute("SELECT RELEASE_LOCK(%s) AS released", (name,))
+            cur.fetchone()
+        except Exception as e:
+            logger.warning('CSI 同步：释放串行锁 %s 失败（连接断开后自动释放）：%s', name, e)
         finally:
             cur.close()
 
@@ -1006,6 +1034,124 @@ def _send_failure_alert(row, retry, reason):
 
 
 # ====================================================================== #
+#  sl-job-issue 串行锁 + 提交前 Floor-Core 批次库存校验
+# ====================================================================== #
+# 生产是 gunicorn -w 4（多进程），进程内锁无效，必须用 MySQL 命名锁。
+# 粒度：站点 + 物料——同一物料的多个批次行（同一次申请拆出来的 line_seq 1..N）
+# 必须串行提交，否则并发扣减同一 lot 会出现负库存 / CSI 拒收。
+JOB_ISSUE_LOCK_PREFIX = 'ji:'
+JOB_ISSUE_LOCK_TIMEOUT = 30           # 秒；拿不到就本轮跳过，下一轮再试
+
+
+def job_issue_lock_name(site, item):
+    """GET_LOCK 锁名：ji:{site}:{item}"""
+    return f'{JOB_ISSUE_LOCK_PREFIX}{str(site or "").strip()}:{str(item or "").strip()}'
+
+
+def floor_core_snapshot(site, item):
+    """该物料 Floor-Core 全部批次的剩余量快照 {lot: qty}（每个 item 只查一次 CSI）。
+
+    get_item_lots 返回的是「每个 loc 一行」，这里按 lot 聚合并只统计 floor 库位。
+    **查询失败返回 None**（不能把查询失败当成「没有库存」把行全部判失败）。
+    """
+    if not site or not item:
+        return None
+    try:
+        rows = CSIClient(site).get_item_lots_strict(item)
+    except Exception as e:
+        logger.warning('CSI 同步：查询 Floor-Core 批次异常 site=%s item=%s: %s', site, item, e)
+        return None
+    if not isinstance(rows, list):
+        # None / 非列表（替身或异常实现）：按「查不到」处理，不阻断同步
+        return None
+    return {b['lot']: float(b['qty']) for b in aggregate_floor_batches(rows)}
+
+
+def _qty_text(value):
+    try:
+        qty = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return str(int(qty)) if qty.is_integer() else str(round(qty, 4))
+
+
+def check_floor_available(repo, row, snapshot, stats):
+    """提交前校验：本行 lot 在 Floor-Core 的剩余量是否够。
+
+    - lot 为空（缺口行）→ 放行，交给现有流程（CSI 会拒，按失败转人工）；
+    - 快照为 None（查询失败）→ 放行，不因查不到库存阻断同步；
+    - 够 → 放行并在内存快照里扣减（同组后续行看到扣减后的余量）；
+    - 不够 → 该行直接判失败（不提交），同组其他行继续。
+    """
+    if snapshot is None:
+        return True
+    lot = (row.get('lot') or '').strip()
+    if not lot:
+        return True
+    qty = _quantity(row.get('quantity'))
+    if qty is None or qty <= 0:
+        return True
+    avail = snapshot.get(lot)
+    if avail is None or avail + 1e-9 < qty:
+        _fail(repo, row,
+              f'Floor-Core 该批次可用量不足（需 {_qty_text(qty)}，'
+              f'可用 {_qty_text(avail if avail is not None else 0)}）', stats)
+        return False
+    snapshot[lot] = avail - qty
+    return True
+
+
+def process_job_issue_group(repo, site, item, rows, stats, sleep_func, caches):
+    """同 (站点, 物料) 的 sl-job-issue 行串行处理：GET_LOCK → 库存快照校验 → 逐行提交。"""
+    lock_name = job_issue_lock_name(site, item)
+    try_lock = getattr(repo, 'try_lock', None)
+    release_lock = getattr(repo, 'release_lock', None)
+    acquired = True
+    if callable(try_lock):
+        try:
+            acquired = bool(try_lock(lock_name, JOB_ISSUE_LOCK_TIMEOUT))
+        except Exception as e:
+            # 锁本身不可用（如替身/只读账号）时退化为「单轮内串行」，不阻断同步
+            logger.warning('CSI 同步：串行锁 %s 获取异常，退化为本轮内串行：%s', lock_name, e)
+            acquired = True
+    if not acquired:
+        stats['lock_skipped'] = stats.get('lock_skipped', 0) + len(rows)
+        logger.info('CSI 同步：%s 已被其它 worker 持有（串行锁），本轮跳过 %s 行',
+                    lock_name, len(rows))
+        return
+    try:
+        snapshot = floor_core_snapshot(site, item)
+        for row in rows:
+            if not check_floor_available(repo, row, snapshot, stats):
+                continue
+            _process_row(repo, row, stats, sleep_func, **caches)
+    finally:
+        if callable(release_lock):
+            release_lock(lock_name)
+
+
+def _job_issue_units(rows):
+    """把本轮候选行切成处理单元：非 job-issue 逐行、job-issue 按 (站点,物料) 成组。
+
+    保持首次出现的顺序——group 在其第一行出现的位置整体处理，不打乱既有节奏。
+    """
+    units = []
+    index = {}
+    for row in rows:
+        if _row_api(row) != API_JOB_ISSUE:
+            units.append(('row', None, [row]))
+            continue
+        key = (str(row.get('siteRef') or '').strip(), (row.get('item') or '').strip())
+        group = index.get(key)
+        if group is None:
+            group = []
+            index[key] = group
+            units.append(('group', key, group))
+        group.append(row)
+    return units
+
+
+# ====================================================================== #
 #  单行处理
 # ====================================================================== #
 def _process_row(repo, row, stats, sleep_func, loc_cache=None, bf_cache=None, floor_cache=None):
@@ -1155,7 +1301,7 @@ def run_once(repo=None, sleep_func=None):
     sleep_func = sleep_func or time.sleep
     stats = {'scanned': 0, 'claimed': 0, 'success': 0, 'queued': 0,
              'retried': 0, 'manual': 0, 'transient': 0, 'skipped': 0, 'noop': 0, 'errors': 0,
-             'floor_aligned': 0, 'batch_aligned': 0}
+             'floor_aligned': 0, 'batch_aligned': 0, 'lock_skipped': 0}
     # 同一轮内同 (item, lot) 只查一次 CSI 库位
     loc_cache = {}
     # 同一轮内同 (job, suffix, item) 只处理一次 Backflush 检查/清除
@@ -1172,14 +1318,19 @@ def run_once(repo=None, sleep_func=None):
     try:
         rows = repo.fetch_candidates(limit=_batch_limit())
         stats['scanned'] = len(rows)
-        for row in rows:
+        caches = dict(loc_cache=loc_cache, bf_cache=bf_cache, floor_cache=floor_cache)
+        for kind, key, unit_rows in _job_issue_units(rows):
             try:
-                _process_row(repo, row, stats, sleep_func, loc_cache=loc_cache,
-                             bf_cache=bf_cache, floor_cache=floor_cache)
+                if kind == 'group':
+                    process_job_issue_group(repo, key[0], key[1], unit_rows,
+                                            stats, sleep_func, caches)
+                else:
+                    _process_row(repo, unit_rows[0], stats, sleep_func, **caches)
             except Exception as e:
-                # 单行异常不得中断整轮
+                # 单个单元异常不得中断整轮（组内某行异常只影响该组剩余行）
                 stats['errors'] += 1
-                logger.exception('CSI 同步：处理行异常 id=%s: %s', row.get('id'), e)
+                logger.exception('CSI 同步：处理行异常 id=%s: %s',
+                                 [r.get('id') for r in unit_rows], e)
     finally:
         if own and conn is not None:
             try:

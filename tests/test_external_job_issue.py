@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
 """外部工单发料 API（POST /api/external/job-issue）测试
 
-覆盖点：
-  1. 正常提交 → 201，接口行字段映射正确
-     （api_name/siteRef/job/warehouse/to_location/documentnumber/um/createby）
-  2. documentNumber 为空 → 取 job[:12]（10 位不截断 / 14 位截断到 12）
-  3. documentNumber 13 位 → 400「超过 CSI 长度 12」
-  4. 鉴权与站点：缺 X-API-Key → 401；X-Site-Ref=999 → 400
-  5. quantity 非法（0 / -1 / 非数字）→ 400
-  6. 重复提交（同 站点+单号+工单+物料+批号）→ 200 duplicated=true，且不新增行
-  7. lot 可选（非 lot 跟踪物料）：不传/空串 → 201，落库 NULL；空 lot 重复提交同样 duplicated
+新口径（按 Floor-Core 批次自动分配）覆盖点：
+  1. 正常提交 → 201，按 Floor-Core 批次拆分多行，字段映射正确
+     （api_name/siteRef/job/warehouse/to_location/documentnumber/um/createby/batch_id/line_seq）
+  2. documentNumber 为空 → 取 job[:12]（10 位不截断 / 14 位截断到 12）；
+     13 位 → 400
+  3. 鉴权与站点：缺 X-API-Key → 401；X-Site-Ref=999 → 400
+  4. quantity 非法（0 / -1 / 非数字）→ 400
+  5. 调用方传的 lot 一律忽略（批次由分配决定）
+  6. 多批次分配：按 CreateDate 升序分段，数量合计 = 申请量，line_seq 递增
+  7. 缺口：超出 Floor-Core 总量 → 可提交部分 + 1 条 lot=NULL 缺口行
+  8. 5 分钟防重窗口：同 job+item 已有 allocated/partial/succeeded 批次 → duplicated
+  9. 非批号跟踪物料 → lot=NULL 单行（现状不变）；跟踪状态未知 → 单行沿用调用方 lot
+ 10. CSI 批次查询失败 → 503，不入队、不占防重窗口
 
 写入路径用假连接注入（不触达真实库、不发任何 CSI 请求）；
 真实库校验用例在数据库不可达时自动 skip。
@@ -26,6 +30,7 @@ import pymysql  # noqa: E402
 from app.config import Config  # noqa: E402
 from app.routes import external as ext  # noqa: E402
 from app.services import csi_service  # noqa: E402
+from app.services import job_issue_alloc as alloc  # noqa: E402
 
 _REAL_CONNECT = pymysql.connect
 API_KEY = ext.EXTERNAL_KEY
@@ -34,28 +39,54 @@ URL = '/api/external/job-issue'
 BODY = {
     'job': 'J000029867',
     'item': 'B052552',
-    'lot': '202505090000036',
+    'lot': 'CALLER-LOT-IGNORED',      # 规则 1：一律忽略
     'quantity': 68,
     'unit': 'EA',
     'submitter': 'wang.wu',
     'documentNumber': 'JOB00001',
 }
 
+# Floor-Core 批次样本：LOT-A（早）40 + LOT-B（晚）50（另有一条非 floor 库位，必须被过滤）
+FLOOR_LOTS = [
+    {'lot': 'LOT-B', 'loc': 'Floor-Core', 'qty_on_hand': 50.0,
+     'create_date': '2025-04-01 08:00:00', 'whse': 'C1'},
+    {'lot': 'LOT-A', 'loc': 'Floor-Core', 'qty_on_hand': 40.0,
+     'create_date': '2025-03-01 08:00:00', 'whse': 'C1'},
+    {'lot': 'LOT-A', 'loc': 'FLOOR-A2', 'qty_on_hand': 10.0,
+     'create_date': '2025-03-01 08:00:00', 'whse': 'C1'},
+    {'lot': 'WH-LOT', 'loc': 'A-01-01', 'qty_on_hand': 999.0,
+     'create_date': '2025-01-01 08:00:00', 'whse': 'C1'},
+]
+
 
 # ====================================================================== #
-#  假数据库（记录 SQL/参数，可模拟已存在行）
+#  假数据库（记录 SQL/参数，可模拟已有批次）
 # ====================================================================== #
 class FakeCursor:
-    def __init__(self, existing=None):
-        self.existing = existing
+    def __init__(self, existing_batch=None, batch_id=5001, first_line_id=9000):
+        self.existing_batch = existing_batch
         self.executed = []
-        self.lastrowid = 9001
+        self.lastrowid = None
         self._one = None
         self.committed = False
+        self._batch_id = batch_id
+        self._next_line_id = first_line_id
 
     def execute(self, sql, params=None):
-        self.executed.append((' '.join(sql.split()), params))
-        self._one = self.existing if 'SELECT id FROM kr_csi_interface' in sql else None
+        s = ' '.join(sql.split())
+        self.executed.append((s, params))
+        up = s.upper()
+        if up.startswith('SELECT') and 'KR_JOB_ISSUE_BATCH' in up:
+            self._one = {'id': self.existing_batch} if self.existing_batch else None
+            return 1
+        if up.startswith('INSERT INTO KR_JOB_ISSUE_BATCH'):
+            self.lastrowid = self._batch_id
+            return 1
+        if up.startswith('INSERT INTO KR_CSI_INTERFACE'):
+            self._next_line_id += 1
+            self.lastrowid = self._next_line_id
+            return 1
+        self._one = None
         return 1
 
     def fetchone(self):
@@ -69,6 +100,7 @@ class FakeConn:
     def __init__(self, cursor):
         self.cur = cursor
         self.committed = False
+        self.rolled_back = False
 
     def cursor(self):
         return self.cur
@@ -76,6 +108,9 @@ class FakeConn:
     def commit(self):
         self.committed = True
         self.cur.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
 
     def __enter__(self):
         return self
@@ -88,8 +123,8 @@ class FakeConn:
 def fake_db(monkeypatch):
     cursor = FakeCursor()
 
-    def _use(existing=None):
-        c = FakeCursor(existing)
+    def _use(existing_batch=None, **kwargs):
+        c = FakeCursor(existing_batch, **kwargs)
         monkeypatch.setattr(ext, 'get_db_connection', lambda: FakeConn(c))
         return c
 
@@ -98,11 +133,18 @@ def fake_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _stub_lot_tracked(monkeypatch):
-    """默认按「批号跟踪」处理，单测不发真实 CSI 请求；需要非跟踪/未知的用例自行覆盖。"""
+    """默认按「批号跟踪」处理；非跟踪/未知的用例自行覆盖"""
     csi_service._clear_lot_tracked_cache()
     monkeypatch.setattr(csi_service.CSIClient, 'is_lot_tracked', lambda self, item: True)
     yield
     csi_service._clear_lot_tracked_cache()
+
+
+@pytest.fixture(autouse=True)
+def _stub_floor_lots(monkeypatch):
+    """默认 Floor-Core 有 LOT-A(40+10) / LOT-B(50) 两批；返回 None 的用例自行覆盖"""
+    monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                        lambda self, item, exclude_floor=False: list(FLOOR_LOTS))
 
 
 def _headers(site='310', key=API_KEY):
@@ -118,14 +160,22 @@ def _post(client, body=None, site='310', key=API_KEY):
     return client.post(URL, json=BODY if body is None else body, headers=_headers(site, key))
 
 
-def _insert(cur):
-    rows = [(s, p) for s, p in cur.executed if s.upper().startswith('INSERT')]
-    assert len(rows) == 1, f'期望 1 条 INSERT，实际 {len(rows)}'
+def _batch_insert(cur):
+    rows = [(s, p) for s, p in cur.executed if s.upper().startswith('INSERT INTO KR_JOB_ISSUE_BATCH')]
+    assert len(rows) == 1, f'期望 1 条批次 INSERT，实际 {len(rows)}'
     return rows[0][1]
 
 
+def _line_inserts(cur):
+    return [p for s, p in cur.executed if s.upper().startswith('INSERT INTO KR_CSI_INTERFACE')]
+
+
+# 行参数下标（与 LINE_INSERT_SQL 的列顺序一一对应）
+L_LOT, L_QTY, L_DOC, L_SEQ, L_BATCH, L_ERR = 3, 4, 9, 10, 14, 15
+
+
 # ====================================================================== #
-#  1/2. 正常提交与 documentNumber 规则
+#  1/2. 正常提交（多批次分配）与 documentNumber 规则
 # ====================================================================== #
 class TestCreate:
     def test_create_success_maps_all_columns(self, client, fake_db):
@@ -135,38 +185,64 @@ class TestCreate:
         assert resp.status_code == 201, resp.get_json()
         body = resp.get_json()
         assert body['success'] is True
-        assert body['id'] == 9001
+        assert body['id'] == 9001                 # 第一条行的 id
+        assert body['batch_id'] == 5001
         assert body['documentnumber'] == 'JOB00001'
+        assert body['requested_qty'] == 68
+        assert body['allocated_qty'] == 68
+        assert body['shortage_qty'] == 0
+        assert body['line_count'] == 2
         assert body['message'] == '已入队'
 
-        p = _insert(cur)
-        assert len(p) == 13
-        assert p[0] == 'sl-job-issue'          # api_name
-        assert p[1] == 310                     # siteRef
-        assert p[2] == 'B052552'               # item
-        assert p[3] == '202505090000036'       # lot
-        assert p[4] == 68                      # quantity
-        assert p[5] == 'EA'                    # um = body.unit
-        assert p[6] == 'J000029867'            # job（含后缀时原样）
-        assert p[7] == 'C1M1'                  # warehouse（310 映射）
-        assert p[8] == Config.CSI_TO_LOCATION  # to_location = Floor-Core
-        assert p[9] == 'JOB00001'              # documentnumber
-        assert p[10].startswith('JIJ000029867-B052552-')
-        assert len(p[10]) <= 128               # traceid 上限
-        assert p[12] == 'wang.wu'              # createby = submitter
+        # 批次头
+        bp = _batch_insert(cur)
+        assert bp[0] == '310'                     # siteref
+        assert bp[1] == 'JOB00001'                # documentnumber = 工单号
+        assert bp[2] == 'J000029867'              # job
+        assert bp[3] == 'B052552'                 # item
+        assert float(bp[4]) == 68                 # requested_qty
+        assert float(bp[5]) == 68                 # allocated_qty
+        assert float(bp[6]) == 0                  # shortage_qty
+        assert bp[7] == 2                         # line_count
+        assert bp[8] == alloc.STATUS_ALLOCATED
+        assert bp[9] == 'wang.wu'                 # createby = submitter
+
+        # 两条接口行：LOT-A 50（40 在 Floor-Core + 10 在 Floor-A2，按 lot 聚合）
+        # + LOT-B 18（CreateDate 升序先扣 LOT-A），documentnumber 相同
+        lines = _line_inserts(cur)
+        assert len(lines) == 2
+        first, second = lines
+        assert first[0] == 'sl-job-issue'
+        assert first[1] == 310
+        assert first[2] == 'B052552'
+        assert first[L_LOT] == 'LOT-A' and first[L_QTY] == 50
+        assert second[L_LOT] == 'LOT-B' and second[L_QTY] == 18
+        assert sum(p[L_QTY] for p in lines) == 68
+        assert [p[L_SEQ] for p in lines] == [1, 2]
+        assert all(p[L_BATCH] == 5001 for p in lines)
+        assert all(p[L_DOC] == 'JOB00001' for p in lines)
+        assert all(p[5] == 'EA' for p in lines)          # um
+        assert all(p[7] == 'C1M1' for p in lines)        # warehouse（310 映射）
+        assert all(p[8] == Config.CSI_TO_LOCATION for p in lines)
+        assert all(p[13] == 'wang.wu' for p in lines)    # createby
+        assert all(p[L_ERR] is None for p in lines)
         assert cur.committed is True
 
-        insert_sql = [s for s, _ in cur.executed if s.upper().startswith('INSERT')][0]
-        assert "from_location, to_location" in insert_sql.replace('  ', ' ')
-        assert 'NULL, %s' in insert_sql        # from_location 为 NULL
-        assert "'F'" in insert_sql and "'PENDING'" in insert_sql
+    def test_caller_lot_is_ignored(self, client, fake_db):
+        """规则 1：调用方传的 lot 一律不采用，全部来自 Floor-Core 批次"""
+        cur = fake_db()
+        resp = _post(client, dict(BODY, lot='SOME-OTHER-LOT'))
+        assert resp.status_code == 201
+        lots = [p[L_LOT] for p in _line_inserts(cur)]
+        assert 'SOME-OTHER-LOT' not in lots
+        assert lots == ['LOT-A', 'LOT-B']
 
     def test_site_410_uses_m1m1(self, client, fake_db):
         cur = fake_db()
         resp = _post(client, site='410')
 
         assert resp.status_code == 201
-        assert _insert(cur)[7] == 'M1M1'
+        assert all(p[7] == 'M1M1' for p in _line_inserts(cur))
 
     def test_document_number_defaults_to_job_when_empty(self, client, fake_db):
         cur = fake_db()
@@ -175,10 +251,10 @@ class TestCreate:
 
         assert resp.status_code == 201
         assert resp.get_json()['documentnumber'] == 'J123456789'
-        assert _insert(cur)[9] == 'J123456789'
+        assert all(p[L_DOC] == 'J123456789' for p in _line_inserts(cur))
 
     def test_document_number_defaults_to_job_when_missing(self, client, fake_db):
-        cur = fake_db()
+        fake_db()
         body = dict(BODY)
         body.pop('documentNumber')
         resp = _post(client, body)
@@ -194,19 +270,18 @@ class TestCreate:
 
         assert resp.status_code == 201
         assert resp.get_json()['documentnumber'] == job[:12]
-        assert _insert(cur)[9] == job[:12]
+        assert all(p[L_DOC] == job[:12] for p in _line_inserts(cur))
 
     def test_document_number_13_chars_rejected(self, client, fake_db):
         fake_db()
         resp = _post(client, dict(BODY, documentNumber='1234567890123'))
 
         assert resp.status_code == 400
-        msg = resp.get_json()['message']
-        assert 'documentNumber 超过 CSI 长度 12' in msg
+        assert 'documentNumber 超过 CSI 长度 12' in resp.get_json()['message']
 
 
 # ====================================================================== #
-#  4/5. 鉴权、站点、quantity 校验
+#  3/4. 鉴权、站点、quantity 校验
 # ====================================================================== #
 class TestValidation:
     def test_missing_api_key(self, client, fake_db):
@@ -246,21 +321,14 @@ class TestValidation:
         assert resp.status_code == 400
         assert field in resp.get_json()['message']
 
-    # -- lot 可选（非 lot 跟踪物料） ----------------------------------------
-    @pytest.mark.parametrize('lot', [None, '', '   '])
-    def test_lot_optional_stores_null(self, client, fake_db, lot):
-        """不传 / 空串 / 全空白 lot → 201，落库 lot 为 NULL（非空串）"""
+    def test_lot_is_not_required(self, client, fake_db):
+        """lot 不再必填（已忽略）：缺省时照样 201"""
         cur = fake_db()
         body = dict(BODY)
-        if lot is None:
-            body.pop('lot')
-        else:
-            body['lot'] = lot
+        body.pop('lot')
         resp = _post(client, body)
-
-        assert resp.status_code == 201, resp.get_json()
-        assert resp.get_json()['message'] == '已入队'
-        assert _insert(cur)[3] is None
+        assert resp.status_code == 201
+        assert len(_line_inserts(cur)) == 2
 
     def test_lot_absent_message_never_mentions_lot(self, client, fake_db):
         """缺 job 时 message 只报 job，不含 lot"""
@@ -276,91 +344,168 @@ class TestValidation:
 
 
 # ====================================================================== #
-#  6. 幂等
+#  5/6/7. 批次分配：多批次 / 缺口 / lot 聚合与 floor 过滤
+# ====================================================================== #
+class TestAllocation:
+    def test_split_by_create_date_ascending(self, client, fake_db):
+        """LOT-A 合计 40+10=50（两个 floor 库位聚合）、LOT-B 50；申请 60 → 50 + 10"""
+        cur = fake_db()
+        resp = _post(client, dict(BODY, quantity=60))
+
+        assert resp.status_code == 201
+        lines = _line_inserts(cur)
+        assert [(p[L_LOT], p[L_QTY]) for p in lines] == [('LOT-A', 50), ('LOT-B', 10)]
+        assert resp.get_json()['allocated_qty'] == 60
+        assert resp.get_json()['shortage_qty'] == 0
+        assert resp.get_json()['line_count'] == 2
+
+    def test_shortage_creates_extra_null_lot_line(self, client, fake_db):
+        """申请 130（Floor-Core 仅 50+50=100）→ 2 条批次行 + 1 条 lot=NULL 缺口行"""
+        cur = fake_db()
+        resp = _post(client, dict(BODY, quantity=130))
+
+        assert resp.status_code == 201
+        body = resp.get_json()
+        assert body['allocated_qty'] == 100
+        assert body['shortage_qty'] == 30
+        assert body['line_count'] == 3
+
+        lines = _line_inserts(cur)
+        assert len(lines) == 3
+        assert [(p[L_LOT], p[L_QTY]) for p in lines[:2]] == [('LOT-A', 50), ('LOT-B', 50)]
+        assert lines[2][L_LOT] is None and lines[2][L_QTY] == 30
+        assert lines[2][L_SEQ] == 3
+        assert '缺 30 EA' in lines[2][L_ERR]
+        assert '请仓库转移库存后重发' in lines[2][L_ERR]
+
+        bp = _batch_insert(cur)
+        assert bp[8] == alloc.STATUS_PARTIAL
+        assert float(bp[6]) == 30          # shortage_qty
+        assert bp[7] == 3                  # line_count 含缺口行
+
+    def test_nothing_on_floor_all_shortage(self, client, fake_db, monkeypatch):
+        """Floor-Core 无批次（非 floor 库位有 999 也不算）→ 单条全缺口行"""
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                            lambda self, item, exclude_floor=False:
+                            [{'lot': 'WH-LOT', 'loc': 'A-01-01', 'qty_on_hand': 999.0,
+                              'create_date': '2025-01-01 08:00:00'}])
+        cur = fake_db()
+        resp = _post(client, dict(BODY, quantity=68))
+
+        assert resp.status_code == 201
+        lines = _line_inserts(cur)
+        assert len(lines) == 1
+        assert lines[0][L_LOT] is None and lines[0][L_QTY] == 68
+        assert resp.get_json()['allocated_qty'] == 0
+        assert resp.get_json()['shortage_qty'] == 68
+
+    def test_lot_query_failure_returns_503_and_skips_enqueue(self, client, fake_db, monkeypatch):
+        """CSI 批次查询失败 → 503，不写批次、不写行（不占 5 分钟窗口）"""
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                            lambda self, item, exclude_floor=False: None)
+        cur = fake_db()
+        resp = _post(client)
+
+        assert resp.status_code == 503
+        assert 'CSI 批次库存查询失败' in resp.get_json()['message']
+        assert not _line_inserts(cur)
+        assert not [s for s, _ in cur.executed
+                    if s.upper().startswith('INSERT INTO KR_JOB_ISSUE_BATCH')]
+
+    def test_aggregate_helper_filters_floor_and_sorts(self):
+        batches = alloc.aggregate_floor_batches(FLOOR_LOTS)
+        assert [(b['lot'], b['qty']) for b in batches] == [('LOT-A', 50.0), ('LOT-B', 50.0)]
+        assert all('floor' in loc.lower() for b in batches for loc in b['locs'])
+
+    def test_allocate_stops_at_need(self):
+        segs, shortage = alloc.allocate(
+            [{'lot': 'A', 'qty': 10}, {'lot': 'B', 'qty': 10}], 4)
+        assert segs == [{'lot': 'A', 'quantity': 4}]
+        assert shortage == 0
+
+
+# ====================================================================== #
+#  8. 5 分钟防重窗口
 # ====================================================================== #
 class TestIdempotency:
-    def test_duplicate_returns_200_and_skips_insert(self, client, fake_db):
-        cur = fake_db(existing={'id': 777})
+    def test_recent_batch_returns_duplicated(self, client, fake_db):
+        cur = fake_db(existing_batch=777)
         resp = _post(client)
 
         assert resp.status_code == 200
         body = resp.get_json()
-        assert body == {
-            'success': True, 'duplicated': True, 'id': 777,
-            'message': '已存在相同发料记录，未重复入队',
-        }
-        assert not [s for s, _ in cur.executed if s.upper().startswith('INSERT')]
-        # 查重条件覆盖 站点+单号+工单+物料+批号（lot 允许 NULL，按空串等价比较）
+        assert body['success'] is True
+        assert body['duplicated'] is True
+        assert body['id'] == 777
+        assert body['batch_id'] == 777
+        assert body['message'] == '5 分钟内已提交过同工单同物料，请勿重复提交'
+        assert not _line_inserts(cur)
+        # 查窗口的 SQL 覆盖 站点 + job + item + 5 分钟 + 成功入队状态
         select_sql, select_params = cur.executed[0]
-        assert 'siteRef = %s' in select_sql and 'documentnumber = %s' in select_sql
-        assert 'job = %s' in select_sql and 'item = %s' in select_sql
-        assert "COALESCE(lot, '') = COALESCE(%s, '')" in select_sql
-        assert select_params[:6] == ('sl-job-issue', 310, 'JOB00001', 'J000029867',
-                                     'B052552', '202505090000036')
+        assert 'FROM kr_job_issue_batch' in select_sql
+        assert 'INTERVAL %s MINUTE' in select_sql
+        assert "status IN (%s, %s, %s)" in select_sql
+        assert select_params[:3] == ('310', 'J000029867', 'B052552')
+        assert select_params[3] == 5
 
-    def test_duplicate_with_null_lot_sends_none_param(self, client, fake_db):
-        """空 lot 复查：参数传 None，NULL 与空串都能命中（不会重复入队）"""
-        cur = fake_db(existing={'id': 778})
-        body = dict(BODY)
-        body.pop('lot')
-        resp = _post(client, body)
+    def test_window_check_happens_before_allocation(self, client, fake_db, monkeypatch):
+        """窗口命中时不查 CSI 库存（省一次远端调用）"""
+        calls = []
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                            lambda self, item, exclude_floor=False: calls.append(item) or [])
+        fake_db(existing_batch=778)
+        resp = _post(client)
 
         assert resp.status_code == 200
         assert resp.get_json()['duplicated'] is True
-        select_sql, select_params = cur.executed[0]
-        assert "COALESCE(lot, '') = COALESCE(%s, '')" in select_sql
-        assert select_params[5] is None
-        assert not [s for s, _ in cur.executed if s.upper().startswith('INSERT')]
+        assert calls == []
+
+    def test_no_recent_batch_enqueues(self, client, fake_db):
+        cur = fake_db(existing_batch=None)
+        resp = _post(client)
+        assert resp.status_code == 201
+        assert 'duplicated' not in resp.get_json()
+        assert len(_line_inserts(cur)) == 2
 
 
 # ====================================================================== #
-#  批号跟踪过滤：非跟踪物料强制清空 lot，未知(None)保留原值
+#  9. 批号跟踪：非跟踪 / 未知
 # ====================================================================== #
 class TestLotTrackedFilter:
-    def test_untracked_item_lot_cleared(self, client, fake_db, monkeypatch):
-        """LotTracked=0/null → 传了 lot 也清空为 NULL（INSERT 与幂等键都用清空后的值）"""
+    def test_untracked_item_single_null_lot_line(self, client, fake_db, monkeypatch):
+        """LotTracked=0/null → lot=NULL 单行（现状不变），不查 Floor-Core 批次"""
+        def _boom(self, item, exclude_floor=False):
+            raise AssertionError('非批号跟踪物料不应查 Floor-Core 批次')
+
         monkeypatch.setattr(csi_service.CSIClient, 'is_lot_tracked', lambda self, item: False)
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict', _boom)
         cur = fake_db()
         resp = _post(client)
 
         assert resp.status_code == 201, resp.get_json()
-        assert _insert(cur)[3] is None
-        assert cur.executed[0][1][5] is None
+        lines = _line_inserts(cur)
+        assert len(lines) == 1
+        assert lines[0][L_LOT] is None
+        assert lines[0][L_QTY] == 68
+        assert resp.get_json()['line_count'] == 1
+        assert resp.get_json()['shortage_qty'] == 0
+        assert _batch_insert(cur)[8] == alloc.STATUS_ALLOCATED
 
-    def test_tracked_item_lot_kept(self, client, fake_db, monkeypatch):
-        monkeypatch.setattr(csi_service.CSIClient, 'is_lot_tracked', lambda self, item: True)
-        cur = fake_db()
-        resp = _post(client)
-
-        assert resp.status_code == 201, resp.get_json()
-        assert _insert(cur)[3] == BODY['lot']
-
-    def test_unknown_keeps_lot(self, client, fake_db, monkeypatch):
-        """CSI 查询失败/查无物料（None）→ 绝不能清真实批次，照常入队"""
+    def test_unknown_tracking_keeps_caller_lot(self, client, fake_db, monkeypatch):
+        """LotTracked 查询失败（None）→ 单行沿用调用方 lot，绝不擅自清空真实批次"""
         monkeypatch.setattr(csi_service.CSIClient, 'is_lot_tracked', lambda self, item: None)
         cur = fake_db()
         resp = _post(client)
 
         assert resp.status_code == 201, resp.get_json()
-        assert _insert(cur)[3] == BODY['lot']
-
-    def test_empty_lot_skips_csi_lookup(self, client, fake_db, monkeypatch):
-        """lot 为空时无需判断，直接入队"""
-        def _boom(self, item):
-            raise AssertionError('lot 为空不应查 CSI')
-
-        monkeypatch.setattr(csi_service.CSIClient, 'is_lot_tracked', _boom)
-        body = dict(BODY)
-        body.pop('lot')
-        cur = fake_db()
-        resp = _post(client, body)
-
-        assert resp.status_code == 201, resp.get_json()
-        assert _insert(cur)[3] is None
+        lines = _line_inserts(cur)
+        assert len(lines) == 1
+        assert lines[0][L_LOT] == BODY['lot']
+        assert lines[0][L_QTY] == 68
 
 
 # ====================================================================== #
-#  真实库（不可达时 skip）：落库字段与幂等复查
+#  真实库（不可达时 skip）：落库字段与 5 分钟窗口
 # ====================================================================== #
 def _real_conn():
     from pymysql.cursors import DictCursor
@@ -390,10 +535,12 @@ class _RealConnCtx:
 
 class TestRealDatabase:
     DOC = 'PYTESTJI0001'
+    JOB = 'PYTESTJ001'        # 真实库用例专用工单号：避免与生产数据撞 5 分钟窗口
 
     def _cleanup(self, conn):
         cur = conn.cursor()
         cur.execute("DELETE FROM kr_csi_interface WHERE documentnumber = %s", (self.DOC,))
+        cur.execute("DELETE FROM kr_job_issue_batch WHERE documentnumber = %s", (self.DOC,))
         conn.commit()
         cur.close()
 
@@ -403,7 +550,7 @@ class TestRealDatabase:
             self._cleanup(conn)
             monkeypatch.setattr(ext, 'get_db_connection', lambda: _RealConnCtx(conn))
 
-            body = dict(BODY, documentNumber=self.DOC)
+            body = dict(BODY, job=self.JOB, documentNumber=self.DOC)
             r1 = _post(client, body)
             r2 = _post(client, body)
 
@@ -412,59 +559,69 @@ class TestRealDatabase:
 
             cur = conn.cursor()
             cur.execute(
-                "SELECT api_name, siteRef, job, warehouse, to_location, documentnumber, um, createby "
-                "FROM kr_csi_interface WHERE documentnumber = %s", (self.DOC,)
+                "SELECT api_name, siteRef, job, warehouse, to_location, documentnumber, um, "
+                "       createby, batch_id, line_seq, lot "
+                "FROM kr_csi_interface WHERE documentnumber = %s ORDER BY line_seq", (self.DOC,)
             )
             rows = cur.fetchall()
+            cur.execute(
+                "SELECT requested_qty, allocated_qty, shortage_qty, line_count, status "
+                "FROM kr_job_issue_batch WHERE documentnumber = %s", (self.DOC,))
+            batch = cur.fetchone()
             cur.close()
-            assert len(rows) == 1
-            row = rows[0]
-            assert row['api_name'] == 'sl-job-issue'
-            assert int(row['siteRef']) == 310
-            assert row['job'] == 'J000029867'
-            assert row['warehouse'] == 'C1M1'
-            assert row['to_location'] == Config.CSI_TO_LOCATION
-            assert row['um'] == 'EA'
-            assert row['createby'] == 'wang.wu'
+            assert len(rows) == 2
+            assert all(r['api_name'] == 'sl-job-issue' for r in rows)
+            assert all(int(r['siteRef']) == 310 for r in rows)
+            assert all(r['warehouse'] == 'C1M1' for r in rows)
+            assert all(r['to_location'] == Config.CSI_TO_LOCATION for r in rows)
+            assert all(r['um'] == 'EA' for r in rows)
+            assert all(r['createby'] == 'wang.wu' for r in rows)
+            assert [r['line_seq'] for r in rows] == [1, 2]
+            assert rows[0]['batch_id'] == rows[1]['batch_id']
+            assert rows[0]['lot'] == 'LOT-A' and rows[1]['lot'] == 'LOT-B'
+            assert float(batch['requested_qty']) == 68
+            assert float(batch['allocated_qty']) == 68
+            assert float(batch['shortage_qty']) == 0
+            assert int(batch['line_count']) == 2
+            assert batch['status'] == alloc.STATUS_ALLOCATED
         finally:
             try:
                 self._cleanup(conn)
             finally:
                 conn.close()
 
-    def test_null_lot_inserted_and_duplicate_detected(self, client, monkeypatch):
-        """不传 lot → 落库 NULL；再提交同 (站点+单号+工单+物料+空 lot) → duplicated"""
-        doc = 'PYTESTJI0002'
+    def test_shortage_line_inserted_with_null_lot(self, client, monkeypatch):
+        """超出 Floor-Core 总量 → 缺口行 lot 落库为 NULL"""
         conn = _real_conn()
+        doc = 'PYTESTJI0002'
         try:
             cur = conn.cursor()
             cur.execute("DELETE FROM kr_csi_interface WHERE documentnumber = %s", (doc,))
+            cur.execute("DELETE FROM kr_job_issue_batch WHERE documentnumber = %s", (doc,))
             conn.commit()
             cur.close()
             monkeypatch.setattr(ext, 'get_db_connection', lambda: _RealConnCtx(conn))
 
-            body = dict(BODY, documentNumber=doc)
-            body.pop('lot')
+            body = dict(BODY, job='PYTESTJ002', documentNumber=doc, quantity=130)
             r1 = _post(client, body)
-            r2 = _post(client, body)
-
             assert r1.status_code == 201, r1.get_json()
-            assert r2.status_code == 200 and r2.get_json()['duplicated'] is True
+            assert r1.get_json()['shortage_qty'] == 30
 
             cur = conn.cursor()
             cur.execute(
-                "SELECT id, lot, lot IS NULL AS lot_null FROM kr_csi_interface "
-                "WHERE documentnumber = %s", (doc,)
-            )
+                "SELECT lot, quantity, line_seq, errormessage FROM kr_csi_interface "
+                "WHERE documentnumber = %s ORDER BY line_seq", (doc,))
             rows = cur.fetchall()
             cur.close()
-            assert len(rows) == 1
-            assert rows[0]['lot'] is None
-            assert int(rows[0]['lot_null']) == 1
+            assert len(rows) == 3
+            assert rows[2]['lot'] is None
+            assert float(rows[2]['quantity']) == 30
+            assert '缺 30 EA' in (rows[2]['errormessage'] or '')
         finally:
             try:
                 cur = conn.cursor()
                 cur.execute("DELETE FROM kr_csi_interface WHERE documentnumber = %s", (doc,))
+                cur.execute("DELETE FROM kr_job_issue_batch WHERE documentnumber = %s", (doc,))
                 conn.commit()
                 cur.close()
             finally:

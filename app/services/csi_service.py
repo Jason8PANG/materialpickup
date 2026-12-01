@@ -762,42 +762,61 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_loc_qty error item={item} lot={lot} loc={loc}: {e}")
             return None
 
+    def _query_item_lots(self, item: str, exclude_floor: bool = True) -> list[dict]:
+        """get_item_lots 的实际查询（异常向上抛，供 strict / 宽松两种包装复用）"""
+        filter_str = (f"Item = N'{item}' AND QtyOnHand > 0 "
+                      f"AND (MrbFlag IS NULL OR MrbFlag <> 1)")
+        props = ["Item", "Loc", "Lot", "QtyOnHand", "WBLotCreateDate", "Whse"]
+        records = self._get_ido("ue_NAI_SLLotLocs", properties=props, filter_str=filter_str)
+        if not records:
+            return []
+
+        result = []
+        for r in records:
+            loc = (r.get("Loc") or "").lower()
+            if exclude_floor and ("floor" in loc or "floor-core" in loc):
+                continue
+            qty = float(r.get("QtyOnHand", 0))
+            if qty <= 0:
+                continue
+            result.append({
+                "lot": r.get("Lot", ""),
+                "loc": r.get("Loc", ""),
+                "qty_on_hand": qty,
+                "create_date": r.get("WBLotCreateDate", ""),
+                "whse": r.get("Whse", ""),
+            })
+
+        # FIFO: 按创建时间升序排列
+        result.sort(key=lambda x: x["create_date"] or "")
+        return result
+
     def get_item_lots(self, item: str, exclude_floor: bool = True) -> list[dict]:
         """
         查询物料批号库存（ue_NAI_SLLotLocs），按 FIFO 排序
         排除 floor/floor-core 库位，以及 Non-Nettable/MRB 库位（MrbFlag = 1）
         返回: [{lot, loc, qty_on_hand, create_date}, ...]
+        注意：查询异常也返回 []（「查无批次」与「查询失败」不可区分），
+        需要区分时用 get_item_lots_strict。
         """
         try:
-            filter_str = (f"Item = N'{item}' AND QtyOnHand > 0 "
-                          f"AND (MrbFlag IS NULL OR MrbFlag <> 1)")
-            props = ["Item", "Loc", "Lot", "QtyOnHand", "WBLotCreateDate", "Whse"]
-            records = self._get_ido("ue_NAI_SLLotLocs", properties=props, filter_str=filter_str)
-            if not records:
-                return []
-
-            result = []
-            for r in records:
-                loc = (r.get("Loc") or "").lower()
-                if exclude_floor and ("floor" in loc or "floor-core" in loc):
-                    continue
-                qty = float(r.get("QtyOnHand", 0))
-                if qty <= 0:
-                    continue
-                result.append({
-                    "lot": r.get("Lot", ""),
-                    "loc": r.get("Loc", ""),
-                    "qty_on_hand": qty,
-                    "create_date": r.get("WBLotCreateDate", ""),
-                    "whse": r.get("Whse", ""),
-                })
-
-            # FIFO: 按创建时间升序排列
-            result.sort(key=lambda x: x["create_date"] or "")
-            return result
+            return self._query_item_lots(item, exclude_floor=exclude_floor)
         except Exception as e:
             logger.error(f"[CSI] get_item_lots error: {e}")
             return []
+
+    def get_item_lots_strict(self, item: str, exclude_floor: bool = False):
+        """同 get_item_lots，但**查询异常返回 None**（空列表=确实没有库存）。
+
+        批次自动分配必须先分清「该物料 Floor-Core 没货（→ 全缺口）」和
+        「CSI 查询失败（→ 不能入队，让调用方稍后重试）」，否则一次网络抖动
+        就会生成一条注定失败的缺口记录。
+        """
+        try:
+            return self._query_item_lots(item, exclude_floor=exclude_floor)
+        except Exception as e:
+            logger.error(f"[CSI] get_item_lots_strict error item={item}: {e}")
+            return None
 
     def get_lot_stock(self, item: str) -> list[dict] | None:
         """按 Lot 的实时可用库存（含分库位明细），供批次号下拉框使用。

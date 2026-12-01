@@ -39,6 +39,14 @@ thead .csi-action-col { z-index: 3; background: #f8f9fa; }
     white-space: nowrap;
     word-break: keep-all;
 }
+/* 工单发料批次折叠：主行浅底，明细行缩进 */
+.csi-batch-row > td { background: #f4f8ff; vertical-align: middle; }
+.csi-batch-sub { font-size: 11px; color: #6c757d; }
+.csi-batch-shortage { color: #c0392b; font-weight: 600; }
+.csi-batch-detail > td:first-child { padding-left: 22px; }
+.csi-batch-detail > td { background: #fbfbfb; }
+.csi-batch-toggle { text-decoration: none; }
+.csi-batch-toggle i { font-size: 11px; color: #0d6efd; }
 /* 操作日志时间线（弹窗内） */
 .csi-log-item {
     position: relative;
@@ -462,6 +470,122 @@ function csiShowLog(btn) {
         });
 }
 
+// ===== 工单发料批次（batch_id）折叠 =====
+// 同一次外部 job-issue 申请会按 Floor-Core 批次拆成 N 行（documentnumber 相同、line_seq 递增），
+// 列表里折叠成一组：主行显示 工单号/物料/申请量/已分配/缺口，展开看各批次明细。
+function csiGroupByBatch(rows) {
+    var groups = [], index = {};
+    (rows || []).forEach(function (r) {
+        var key = r.batch_id ? ('b' + r.batch_id) : ('r' + r.id);
+        if (!index[key]) {
+            index[key] = { batch_id: r.batch_id, rows: [] };
+            groups.push(index[key]);
+        }
+        index[key].rows.push(r);
+    });
+    return groups;
+}
+
+function csiBatchAgg(rows) {
+    var agg = { done: 0, failed: 0, pending: 0 };
+    rows.forEach(function (r) {
+        if (r.is_sync === 1) agg.done += 1;
+        else if (r.is_sync === 2) agg.failed += 1;
+        else agg.pending += 1;
+    });
+    return agg;
+}
+
+// 单行 HTML（明细行与普通行共用）
+function csiRowHtml(r) {
+    var trace = csiEsc(r.traceid);
+    var err = csiEsc(r.errormessage);
+    var syncCell = (r.is_sync === null || r.is_sync === undefined)
+        ? '-' : csiSyncBadge(r.is_sync, r.is_sync_label);
+    return '<td class="text-muted">' + csiEsc(r.id) + '</td>' +
+        '<td>' + csiRequestCell(r) + '</td>' +
+        '<td>' + csiVal(r.coil_id) + '</td>' +
+        '<td>' + csiVal(r.api_name) + '</td>' +
+        '<td>' + csiVal(r.item) + '</td>' +
+        '<td>' + csiVal(r.lot) + '</td>' +
+        '<td class="text-end">' + csiVal(r.quantity) + '</td>' +
+        '<td>' + csiVal(r.um) + '</td>' +
+        '<td>' + csiVal(r.warehouse) + '</td>' +
+        '<td>' + csiVal(r.from_location) + '</td>' +
+        '<td>' + csiVal(r.to_location) + '</td>' +
+        '<td>' + csiVal(r.reasoncode) + '</td>' +
+        '<td>' + csiVal(r.account) + '</td>' +
+        '<td class="csi-trace">' + (trace || '-') + '</td>' +
+        '<td>' + syncCell + '</td>' +
+        '<td>' + csiStatusBadge(r.status) + '</td>' +
+        '<td class="text-end">' + csiVal(r.retry_count) + '</td>' +
+        '<td><span class="d-inline-block text-truncate" style="max-width:200px" title="' + err + '">' + (err || '-') + '</span></td>' +
+        '<td>' + csiVal(r.submitted_at) + '</td>' +
+        '<td>' + csiVal(r.last_poll_at) + '</td>' +
+        csiActionCell(r);
+}
+
+// 批次主行：工单号 / 物料 / 申请量 / 已分配 / 缺口（缺口标红）
+function csiBatchMainHtml(g) {
+    var first = g.rows[0];
+    var agg = csiBatchAgg(g.rows);
+    var um = first.um || '';
+    var reqQty = first.batch_requested_qty;
+    var allocQty = first.batch_allocated_qty;
+    var shortQty = Number(first.batch_shortage_qty || 0);
+    var syncLabel = agg.pending ? __('csi.sync_pending')
+        : (agg.failed ? __('csi.sync_failed') : __('csi.sync_success'));
+    var syncCls = agg.pending ? 'bg-warning text-dark' : (agg.failed ? 'bg-danger' : 'bg-success');
+    var shortageCell = shortQty > 0
+        ? '<span class="csi-batch-shortage">' +
+          csiEsc(__('csi.batch_shortage_tip').replace('{qty}', shortQty).replace('{um}', um)) + '</span>'
+        : '-';
+    var qtyHtml = csiVal(reqQty) +
+        (allocQty !== null && allocQty !== undefined
+            ? '<div class="csi-batch-sub">' + csiEsc(__('csi.batch_allocated')) + ' ' + csiEsc(allocQty) + '</div>'
+            : '');
+    return '<td class="text-muted">' +
+            '<button type="button" class="btn btn-link btn-sm p-0 csi-batch-toggle" data-batch="' +
+            csiEsc(g.batch_id) + '" title="' + csiEsc(__('csi.batch_expand')) + '">' +
+            '<i class="fas fa-chevron-right fa-fw"></i></button>' +
+            '<span title="' + csiEsc(__('csi.batch_group')) + '">#' + csiEsc(g.batch_id) + '</span>' +
+        '</td>' +
+        '<td>' + csiVal(first.documentnumber) + '</td>' +
+        '<td>-</td>' +
+        '<td>' + csiVal(first.api_name) + '</td>' +
+        '<td>' + csiVal(first.item) + '</td>' +
+        '<td>' + csiEsc(__('csi.batch_lines').replace('{n}', g.rows.length)) + '</td>' +
+        '<td class="text-end">' + qtyHtml + '</td>' +
+        '<td>' + csiVal(um) + '</td>' +
+        '<td>' + csiVal(first.warehouse) + '</td>' +
+        '<td>-</td>' +
+        '<td>' + csiVal(first.to_location) + '</td>' +
+        '<td>-</td>' +
+        '<td>-</td>' +
+        '<td class="csi-trace">-</td>' +
+        '<td><span class="badge ' + syncCls + '">' + csiEsc(syncLabel) + '</span></td>' +
+        '<td>' + csiEsc(__('csi.batch_status_' + String(first.batch_status || ''))) + '</td>' +
+        '<td class="text-end">-</td>' +
+        '<td>' + shortageCell + '</td>' +
+        '<td>' + csiVal(first.createdate) + '</td>' +
+        '<td>-</td>' +
+        '<td class="text-center csi-action-col">-</td>';
+}
+
+function csiRenderGroups(rows) {
+    return csiGroupByBatch(rows).map(function (g) {
+        if (!g.batch_id) {
+            return '<tr>' + csiRowHtml(g.rows[0]) + '</tr>';
+        }
+        var main = '<tr class="csi-batch-row">' + csiBatchMainHtml(g) + '</tr>';
+        var details = g.rows.map(function (r) {
+            return '<tr class="csi-batch-detail" data-batch="' + csiEsc(g.batch_id) + '" style="display:none;">' +
+                csiRowHtml(r) + '</tr>';
+        }).join('');
+        return main + details;
+    }).join('');
+}
+
 function loadCsi() {    var tb = document.getElementById('csiBody');
     tb.innerHTML = '<tr><td colspan="21" class="text-center text-muted py-4">' + csiEsc(__('csi.loading')) + '</td></tr>';
     apiGet('/api/csi-interface?' + buildCsiQuery(true), function (resp) {
@@ -475,35 +599,7 @@ function loadCsi() {    var tb = document.getElementById('csiBody');
         if (!resp.data || resp.data.length === 0) {
             tb.innerHTML = '<tr><td colspan="21" class="text-center text-muted py-4">' + csiEsc(__('csi.no_data')) + '</td></tr>';
         } else {
-            tb.innerHTML = resp.data.map(function (r) {
-                var trace = csiEsc(r.traceid);
-                var err = csiEsc(r.errormessage);
-                var syncCell = (r.is_sync === null || r.is_sync === undefined)
-                    ? '-' : csiSyncBadge(r.is_sync, r.is_sync_label);
-                return '<tr>' +
-                    '<td class="text-muted">' + csiEsc(r.id) + '</td>' +
-                    '<td>' + csiRequestCell(r) + '</td>' +
-                    '<td>' + csiVal(r.coil_id) + '</td>' +
-                    '<td>' + csiVal(r.api_name) + '</td>' +
-                    '<td>' + csiVal(r.item) + '</td>' +
-                    '<td>' + csiVal(r.lot) + '</td>' +
-                    '<td class="text-end">' + csiVal(r.quantity) + '</td>' +
-                    '<td>' + csiVal(r.um) + '</td>' +
-                    '<td>' + csiVal(r.warehouse) + '</td>' +
-                    '<td>' + csiVal(r.from_location) + '</td>' +
-                    '<td>' + csiVal(r.to_location) + '</td>' +
-                    '<td>' + csiVal(r.reasoncode) + '</td>' +
-                    '<td>' + csiVal(r.account) + '</td>' +
-                    '<td class="csi-trace">' + (trace || '-') + '</td>' +
-                    '<td>' + syncCell + '</td>' +
-                    '<td>' + csiStatusBadge(r.status) + '</td>' +
-                    '<td class="text-end">' + csiVal(r.retry_count) + '</td>' +
-                    '<td><span class="d-inline-block text-truncate" style="max-width:200px" title="' + err + '">' + (err || '-') + '</span></td>' +
-                    '<td>' + csiVal(r.submitted_at) + '</td>' +
-                    '<td>' + csiVal(r.last_poll_at) + '</td>' +
-                    csiActionCell(r) +
-                    '</tr>';
-            }).join('');
+            tb.innerHTML = csiRenderGroups(resp.data);
         }
         renderPager();
     }, function (resp) {
@@ -569,7 +665,19 @@ document.getElementById('csiBody').addEventListener('click', function (e) {
     btn = target.closest('.csi-log-btn');
     if (btn) { csiShowLog(btn); return; }
     btn = target.closest('.csi-cancel-btn');
-    if (btn) csiCancel(btn);
+    if (btn) { csiCancel(btn); return; }
+    // 批次折叠：点主行箭头展开/收起同 batch_id 的各批次明细
+    btn = target.closest('.csi-batch-toggle');
+    if (btn) {
+        e.preventDefault();
+        var batchId = btn.getAttribute('data-batch');
+        var open = btn.getAttribute('data-open') === '1';
+        document.querySelectorAll('#csiBody tr.csi-batch-detail[data-batch="' + batchId + '"]')
+            .forEach(function (tr) { tr.style.display = open ? 'none' : ''; });
+        btn.setAttribute('data-open', open ? '0' : '1');
+        var icon = btn.querySelector('i');
+        if (icon) icon.className = open ? 'fas fa-chevron-right fa-fw' : 'fas fa-chevron-down fa-fw';
+    }
 });
 // 所有筛选控件回车即查询（含 ID / 接口 / 卷标ID）
 ['fSync', 'fStatus', 'fItem', 'fLot', 'fDateFrom', 'fDateTo',
