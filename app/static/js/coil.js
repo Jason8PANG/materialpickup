@@ -49,14 +49,14 @@ function initLotCombobox(el, partNumber, onPicked) {
     $el.select2({
         width: '100%',
         tags: true,                 // 允许自由输入：CSI 查不到/接口失败时仍可手填批号
-        minimumInputLength: 1,      // 输入关键字才查库存，避免打开即打满 CSI
-        placeholder: '批号(Lot)：输入关键字搜索可用库存',
+        minimumInputLength: 0,      // 打开/按↓即列出该物料全部可用批次（同 item 批次不多）
+        placeholder: '批号(Lot)：点击展开全部可用批次',
         dropdownParent: $($el.closest('.modal')[0] || document.body),
         ajax: {
             url: '/api/validate/lot-stock',
             dataType: 'json',
-            delay: 300,             // 防抖
-            cache: true,
+            delay: 100,             // 轻微防抖即可
+            cache: false,           // 每次打开都重新拉最新库存（方案B：准确性优先）
             data: function (params) {
                 return {part_number: partNumber, q: params.term || ''};
             },
@@ -91,11 +91,17 @@ function initLotCombobox(el, partNumber, onPicked) {
         },
         templateSelection: function (d) { return d.id ? d.id : ''; },
         language: {
-            inputTooShort: function () { return '输入关键字搜索批号，或直接输入批号后回车'; },
+            inputTooShort: function () { return '可直接选择批次，或输入关键字筛选'; },
             noResults: function () { return 'CSI 无此批号，可直接按回车输入'; },
             searching: function () { return '查询 CSI 库存…'; },
             loadError: function () { return 'CSI 查询失败，可直接手动输入批号'; }
         }
+    });
+
+    // 每次打开都重新拉全量：清掉上一轮残留的搜索词，配合 cache:false 保证数量最新
+    $el.on('select2:opening', function () {
+        var s2 = $el.data('select2');
+        if (s2 && s2.$search) s2.$search.val('');
     });
 
     // 选中/关闭即触发原有校验（批号存在性 + 数量比对），保持既有保存流程
