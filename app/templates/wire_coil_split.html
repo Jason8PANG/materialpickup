@@ -1,5 +1,18 @@
 {% extends "base.html" %}
 {% block title %}卷标拆分 - 物料领取看板{% endblock %}
+{% block head %}
+<link href="https://unpkg.com/select2@4.1.0-rc.0/dist/css/select2.min.css?v=20261203a" rel="stylesheet">
+<style>
+    /* 目标库位 Select2：与 Bootstrap form-select 视觉对齐 */
+    .select2-container { width: 100% !important; }
+    .select2-container--default .select2-selection--single {
+        height: 38px; padding: 6px 10px; border-color: #dee2e6; border-radius: .375rem;
+    }
+    .select2-container--default .select2-selection--single .select2-selection__arrow { height: 36px; }
+    .select2-container--default .select2-selection--single .select2-selection__rendered { line-height: 24px; }
+    .split-pager .page-item { cursor: pointer; }
+</style>
+{% endblock %}
 {% block content %}
 <div class="row g-3">
     <div class="col-12 col-xl-5">
@@ -28,7 +41,7 @@
                     <div class="col-12 col-md-6">
                         <label class="form-label small mb-1" data-i18n="wire_split.split_qty">拆分数量</label>
                         <div class="input-group">
-                            <input type="number" class="form-control" id="qtyInput" min="0" step="0.001"
+                            <input type="number" class="form-control" id="qtyInput" min="0.0001" step="any"
                                    data-i18n="wire_split.qty_ph" placeholder="拆分数量">
                             <span class="input-group-text" id="unitText">-</span>
                         </div>
@@ -132,16 +145,38 @@
                         </tbody>
                     </table>
                 </div>
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2">
+                    <div class="small text-muted" id="splitTotal"></div>
+                    <div class="d-flex align-items-center gap-3">
+                        <div class="d-flex align-items-center gap-1 small text-muted">
+                            <span data-i18n="wire_split.page_size">每页</span>
+                            <select class="form-select form-select-sm" id="pageSize" style="width:auto">
+                                <option value="20">20</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                                <option value="200">200</option>
+                            </select>
+                        </div>
+                        <nav>
+                            <ul class="pagination pagination-sm mb-0 split-pager" id="splitPager"></ul>
+                        </nav>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
 </div>
 {% endblock %}
 {% block scripts %}
+<script src="https://unpkg.com/jquery@3.7.1/dist/jquery.min.js?v=20261203a"></script>
+<script src="https://unpkg.com/select2@4.1.0-rc.0/dist/js/select2.min.js?v=20261203a"></script>
 <script>
 const SPLIT_LOC_DEFAULT = 'STOCK';
 let coilState = null;      // 当前查询到的卷标（含剩余量）
 let locLoaded = false;
+let splitPage = 1;         // 历史列表当前页
+let splitPageSize = 20;    // 每页条数（白名单 20/50/100/200）
+let splitPages = 0;
 
 function el(id) { return document.getElementById(id); }
 
@@ -153,21 +188,72 @@ function fmtQty(v, unit) {
 
 function esc(v) { return escapeHtml(v == null ? '' : String(v)); }
 
-// ------------------- 下拉选项：CSI 实时库位 -------------------
+// ------------------- 目标库位：Select2 可搜索（不可自由输入） -------------------
+function isFloorLoc(name) {
+    return String(name || '').trim().toLowerCase().startsWith('floor');
+}
+
+function initLocSelect() {
+    if (locLoaded) return;
+    // 未加载 Select2（CDN 不可用）→ 保留原生下拉，功能不受影响
+    if (!window.jQuery || !window.jQuery.fn.select2) { locLoaded = true; return; }
+    const $ = window.jQuery, $el = $(el('locSelect'));
+    if ($el.data('select2')) { locLoaded = true; return; }
+    $el.select2({
+        width: '100%',
+        tags: false,              // 库位必须是合法值，不允许自由输入
+        minimumInputLength: 0,    // 点击/打开即列出全部库位，输入即筛选
+        placeholder: __('wire_split.to_location_ph') || '选择目标库位',
+        language: {
+            noResults: function () { return __('wire_split.loc_no_results') || '无匹配库位'; },
+            searching: function () { return __('wire_split.loc_searching') || '筛选库位…'; },
+            inputTooShort: function () { return __('wire_split.loc_filter_hint') || '输入关键字筛选库位'; }
+        }
+    });
+    // 每次打开清空搜索词，保证「打开即列出全部库位」（同 coil.js 批次下拉）
+    $el.on('select2:opening', function () {
+        const s2 = $el.data('select2');
+        if (s2 && s2.$search) s2.$search.val('');
+    });
+    locLoaded = true;
+}
+
+// Select2 初始化后需 trigger('change') 才能同步显示
+function setLocValue(val) {
+    const sel = el('locSelect');
+    if (window.jQuery && window.jQuery(sel).data('select2')) {
+        window.jQuery(sel).val(val).trigger('change');
+    } else if (sel) {
+        sel.value = val;
+    }
+}
+
 function loadOptions() {
     fetch('/api/wire/coil-split/options')
         .then(r => r.json())
         .then(resp => {
-            if (!resp.success) return;
-            const locs = resp.data.locations || [];
+            if (!resp.success) throw new Error('options failed');
+            // 前端再兜一层：目标库位不能是车间库位（floor*）
+            let locs = (resp.data.locations || []).filter(l => !isFloorLoc(l));
+            if (!locs.length) locs = [SPLIT_LOC_DEFAULT];
             const sel = el('locSelect');
             const keep = sel.value || SPLIT_LOC_DEFAULT;
             sel.innerHTML = locs.map(l =>
                 `<option value="${esc(l)}">${esc(l)}</option>`).join('');
-            sel.value = locs.includes(keep) ? keep : (locs.includes(SPLIT_LOC_DEFAULT) ? SPLIT_LOC_DEFAULT : (locs[0] || SPLIT_LOC_DEFAULT));
-            locLoaded = true;
+            const chosen = locs.includes(keep) ? keep
+                : (locs.includes(SPLIT_LOC_DEFAULT) ? SPLIT_LOC_DEFAULT : locs[0]);
+            sel.value = chosen;
+            initLocSelect();
+            setLocValue(chosen);
         })
-        .catch(() => { locLoaded = true; });
+        .catch(() => {
+            // CSI 库位拉取失败：STOCK 保底仍可选
+            const sel = el('locSelect');
+            sel.innerHTML = `<option value="${SPLIT_LOC_DEFAULT}">${SPLIT_LOC_DEFAULT}</option>`;
+            sel.value = SPLIT_LOC_DEFAULT;
+            initLocSelect();
+            setLocValue(SPLIT_LOC_DEFAULT);
+        });
 }
 
 // ------------------- 卷标查询（自动带出） -------------------
@@ -249,20 +335,31 @@ function updateQtyHint() {
 function submitSplit() {
     const coilId = el('coilInput').value.trim();
     if (!coilId) { showToast('warning', __('wire_split.coil_required')); return; }
-    const qty = Number(el('qtyInput').value || 0);
-    if (!(qty > 0)) { showToast('warning', __('wire_split.qty_required')); return; }
+    const rawQty = el('qtyInput').value.trim();
+    const qty = Number(rawQty || 0);
+    // 前端先挡：非数字 / ≤0 直接提示，不发请求（后端仍会二次校验）
+    if (!rawQty || isNaN(qty) || qty <= 0) {
+        showToast('warning', __('wire_split.qty_required'));
+        return;
+    }
+    if (!/^\d*(\.\d{0,4})?$/.test(rawQty)) {
+        showToast('warning', __('wire_split.qty_decimals'));
+        return;
+    }
     if (coilState && qty > Number(coilState.remain_orig || 0) + 0.001) {
         showToast('error', `${__('wire_split.qty_exceeds')} ${fmtQty(coilState.remain_orig, coilState.unit)}`);
         return;
     }
     const reason = el('reasonSelect').value;
     if (!reason) { showToast('warning', __('wire_split.reason_required')); return; }
+    const toLoc = el('locSelect').value || SPLIT_LOC_DEFAULT;
+    if (isFloorLoc(toLoc)) { showToast('warning', __('wire_split.loc_floor_forbidden')); return; }
     const payload = {
         coil_id: coilId,
         split_qty: qty,
         reason_code: reason,
         reason_text: el('remarkInput').value.trim() || null,
-        to_location: el('locSelect').value || SPLIT_LOC_DEFAULT
+        to_location: toLoc
     };
     const ok = confirm(__('wire_split.confirm'));
     if (!ok) return;
@@ -282,6 +379,7 @@ function submitSplit() {
             showToast('success', j.message || __('wire_split.success'));
             el('qtyInput').value = '';
             el('remarkInput').value = '';
+            splitPage = 1;          // 新记录在最前，回到第 1 页
             lookupCoil();
             loadList();
         })
@@ -296,6 +394,8 @@ function buildQuery() {
     if (el('fReason').value) p.set('reason_code', el('fReason').value);
     if (el('fDateFrom').value) p.set('date_from', el('fDateFrom').value);
     if (el('fDateTo').value) p.set('date_to', el('fDateTo').value);
+    p.set('page', splitPage);
+    p.set('page_size', splitPageSize);
     return p.toString();
 }
 
@@ -317,6 +417,56 @@ function csiBadge(status) {
     return `<span class="badge ${cls}">${esc(text)}</span>`;
 }
 
+// 页码窗口：首末页 + 当前页附近，其余用省略号（…）
+function pageWindow(cur, last) {
+    const out = [];
+    const push = v => { if (out[out.length - 1] !== v) out.push(v); };
+    push(1);
+    for (let i = cur - 1; i <= cur + 1; i++) {
+        if (i > 1 && i < last) push(i);
+    }
+    if (last > 1) push(last);
+    const seq = [];
+    out.forEach((p, i) => {
+        if (i > 0 && p - out[i - 1] > 1) seq.push('…');
+        seq.push(p);
+    });
+    return seq;
+}
+
+function renderPager(total, pages) {
+    splitPages = pages;
+    const last = Math.max(1, pages || 1);
+    if (splitPage > last) splitPage = last;
+    const ul = el('splitPager');
+    const item = (label, page, opts) => {
+        opts = opts || {};
+        const cls = 'page-item' + (opts.active ? ' active' : '') + (opts.disabled ? ' disabled' : '');
+        const data = opts.disabled || opts.active || opts.dots ? '' : ` data-page="${page}"`;
+        return `<li class="${cls}"><a class="page-link"${data}>${label}</a></li>`;
+    };
+    let html = item(__('wire_split.prev') || '上一页', splitPage - 1,
+                    { disabled: splitPage <= 1 });
+    pageWindow(splitPage, last).forEach(p => {
+        html += (p === '…') ? item('…', '', { dots: true, disabled: true })
+                            : item(p, p, { active: p === splitPage });
+    });
+    html += item(__('wire_split.next') || '下一页', splitPage + 1,
+                 { disabled: splitPage >= last });
+    ul.innerHTML = html;
+    el('splitTotal').textContent =
+        `${__('wire_split.total') || '共'} ${total} ${__('wire_split.unit_records') || '条'}`;
+    ul.querySelectorAll('a[data-page]').forEach(a => {
+        a.addEventListener('click', function (e) {
+            e.preventDefault();
+            const target = parseInt(this.getAttribute('data-page'), 10);
+            if (!target || target === splitPage) return;
+            splitPage = target;
+            loadList();
+        });
+    });
+}
+
 function loadList() {
     fetch('/api/wire/coil-split?' + buildQuery())
         .then(r => r.json())
@@ -324,8 +474,11 @@ function loadList() {
             const tb = el('splitBody');
             if (!resp.success) {
                 tb.innerHTML = `<tr><td colspan="8" class="text-center text-danger">${esc(resp.message)}</td></tr>`;
+                el('splitTotal').textContent = '';
+                el('splitPager').innerHTML = '';
                 return;
             }
+            renderPager(resp.total || 0, resp.pages || 0);
             if (!resp.data.length) {
                 tb.innerHTML = `<tr><td colspan="8" class="text-center text-muted">${__('wire_split.no_data')}</td></tr>`;
                 return;
@@ -356,7 +509,7 @@ function resetForm() {
     el('unitText').textContent = '-';
     el('submitBtn').disabled = true;
     coilState = null;
-    if (locLoaded) el('locSelect').value = SPLIT_LOC_DEFAULT;
+    if (locLoaded) setLocValue(SPLIT_LOC_DEFAULT);
 }
 
 document.getElementById('lookupBtn').addEventListener('click', lookupCoil);
@@ -367,7 +520,24 @@ document.getElementById('coilInput').addEventListener('blur', lookupCoil);
 document.getElementById('qtyInput').addEventListener('input', updateQtyHint);
 document.getElementById('submitBtn').addEventListener('click', submitSplit);
 document.getElementById('resetBtn').addEventListener('click', resetForm);
-document.getElementById('searchBtn').addEventListener('click', loadList);
+
+// 筛选条件变化 → 回第 1 页再查；查询按钮同样回第 1 页
+function applyFilters() {
+    splitPage = 1;
+    loadList();
+}
+document.getElementById('searchBtn').addEventListener('click', applyFilters);
+['fCoil', 'fPart', 'fReason', 'fDateFrom', 'fDateTo'].forEach(id => {
+    const node = document.getElementById(id);
+    if (node) node.addEventListener('change', applyFilters);
+});
+// 切换每页条数 → 回第 1 页
+document.getElementById('pageSize').addEventListener('change', function () {
+    const size = parseInt(this.value, 10);
+    splitPageSize = [20, 50, 100, 200].includes(size) ? size : 20;
+    splitPage = 1;
+    loadList();
+});
 
 document.addEventListener('DOMContentLoaded', function () {
     loadOptions();

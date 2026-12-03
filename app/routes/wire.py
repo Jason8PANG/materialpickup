@@ -15,6 +15,7 @@ import io as _io
 import logging
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, jsonify, request, session, render_template, Response
 from pymysql.err import IntegrityError
@@ -545,11 +546,53 @@ COIL_SPLIT_REASONS = [
 ]
 COIL_SPLIT_REASON_CODES = tuple(r['code'] for r in COIL_SPLIT_REASONS)
 COIL_SPLIT_REASON_LABELS = {r['code']: r['label'] for r in COIL_SPLIT_REASONS}
-# 允许拆分的卷标状态：在车间（正常场景）/ 在库（未领用或已退回仓库的卷标）
-COIL_SPLIT_ALLOWED_STATUSES = ('in_shop', 'in_stock')
+# 允许拆分的卷标状态：仅「在车间」（拆分 = 车间退回仓库，往仓库方向）
+COIL_SPLIT_ALLOWED_STATUSES = ('in_shop',)
+COIL_SPLIT_ALLOWED_STATUS_LABEL = '在车间'
 COIL_SPLIT_DEFAULT_TO_LOCATION = 'STOCK'
 # 拆分数量与剩余量比较的容差（原始单位；吸收 FT↔mm 换算的 3 位小数进位误差）
 COIL_SPLIT_TOLERANCE = 0.001
+# 拆分数量最多 4 位小数（与 DECIMAL(18,4) 一致）
+COIL_SPLIT_QTY_QUANT = Decimal('0.0001')
+# 拆分历史分页：每页条数白名单
+COIL_SPLIT_PAGE_SIZES = (20, 50, 100, 200)
+COIL_SPLIT_DEFAULT_PAGE_SIZE = 20
+
+
+def _split_parse_qty(raw):
+    """拆分数量解析：返回 (Decimal, 错误消息)。
+
+    规则：必须是有限正数、最多 4 位小数；非数字 / NaN / Infinity / ≤0 / 超 4 位小数一律报错。
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, '请输入拆分数量'
+    try:
+        qty = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None, '拆分数量格式无效'
+    if not qty.is_finite():
+        return None, '拆分数量格式无效'
+    try:
+        if qty != qty.quantize(COIL_SPLIT_QTY_QUANT):
+            return None, '拆分数量最多 4 位小数'
+    except InvalidOperation:
+        return None, '拆分数量格式无效'
+    if qty <= 0:
+        return None, '拆分数量必须大于 0'
+    return qty, None
+
+
+def _pos_page_int(raw, default, upper=None):
+    """正整数参数解析（非法/非正回落默认；upper 不为空时超过上限回落默认）"""
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    if upper is not None and val > upper:
+        return default
+    return val
 
 
 def _coil_used_mm(cur, coil_id):
@@ -616,7 +659,10 @@ def api_coil_split_lookup(coil_id):
 
 @wire_bp.route('/api/wire/coil-split/options', methods=['GET'])
 def api_coil_split_options():
-    """拆分下拉选项：原因预设 + CSI 实时库位列表（失败降级为 ['STOCK']）"""
+    """拆分下拉选项：原因预设 + CSI 实时库位列表（失败降级为 ['STOCK']）
+
+    目标库位是「往仓库方向」，车间库位（floor*）不能作为目标，直接过滤掉。
+    """
     user, err = _check_login()
     if err:
         return err
@@ -627,12 +673,25 @@ def api_coil_split_options():
     except Exception as e:      # CSI 不可用不能阻断页面
         logger.warning('[卷标拆分] CSI 库位查询失败，降级为 STOCK：%s', e)
         locations = []
+    # 过滤车间库位（大小写不敏感）+ 去空去重，保持 CSI 返回顺序
+    cleaned, seen = [], set()
+    for loc in locations or []:
+        name = str(loc or '').strip()
+        if not name or name.lower().startswith('floor'):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    locations = cleaned
+    # 保底：CSI 拉取失败 / 全被过滤时仍能选 STOCK
     if not locations:
         locations = [COIL_SPLIT_DEFAULT_TO_LOCATION]
     return jsonify({'success': True, 'data': {
         'reasons': COIL_SPLIT_REASONS,
         'locations': locations,
         'default_location': COIL_SPLIT_DEFAULT_TO_LOCATION,
+        'page_sizes': list(COIL_SPLIT_PAGE_SIZES),
     }})
 
 
@@ -649,18 +708,19 @@ def api_coil_split_create():
     coil_id = str(data.get('coil_id') or '').strip()
     if not coil_id:
         return jsonify({'success': False, 'message': '请输入卷标ID'}), 400
-    try:
-        split_qty = round(float(data.get('split_qty')), 4)
-    except (TypeError, ValueError):
-        return jsonify({'success': False, 'message': '拆分数量格式无效'}), 400
-    if split_qty <= 0:
-        return jsonify({'success': False, 'message': '拆分数量必须大于 0'}), 400
+    split_qty, qty_err = _split_parse_qty(data.get('split_qty'))
+    if qty_err:
+        return jsonify({'success': False, 'message': qty_err}), 400
     reason_code = str(data.get('reason_code') or '').strip()
     if reason_code not in COIL_SPLIT_REASON_CODES:
         return jsonify({'success': False,
                         'message': f'拆分原因非法，仅支持 {"/".join(COIL_SPLIT_REASON_CODES)}'}), 400
     reason_text = str(data.get('reason_text') or '').strip()[:255] or None
     to_location = str(data.get('to_location') or '').strip() or COIL_SPLIT_DEFAULT_TO_LOCATION
+    # 目标库位只能是仓库方向：车间库位 floor* 一律拒绝
+    if to_location.lower().startswith('floor'):
+        return jsonify({'success': False,
+                        'message': '目标库位不能是车间库位（floor*），拆分是往仓库方向'}), 400
     operator = user.get('username') or 'SYSTEM'
     now = datetime.now()
 
@@ -689,7 +749,7 @@ def api_coil_split_create():
                 'success': False,
                 'message': f'卷标 {coil_id} 当前状态为「'
                            f'{COIL_STATUS_LABELS.get(status, status) or "未知"}」，'
-                           f'仅「在车间 / 在库」的卷标可拆分'
+                           f'仅「{COIL_SPLIT_ALLOWED_STATUS_LABEL}」的卷标可以拆分'
             }), 400
 
         remain_mm, remain_orig, factor = _coil_split_remain(cur, coil)
@@ -775,7 +835,7 @@ def api_coil_split_create():
     return jsonify({
         'success': True,
         'split_id': split_id,
-        'split_qty': split_qty,
+        'split_qty': float(split_qty),
         'split_mm': split_mm,
         'unit': coil.get('unit'),
         'remain_after': remain_after,
@@ -788,7 +848,7 @@ def api_coil_split_create():
 
 @wire_bp.route('/api/wire/coil-split', methods=['GET'])
 def api_coil_split_list():
-    """拆分历史列表（站点隔离，LIMIT 200，id DESC）"""
+    """拆分历史列表（站点隔离，id DESC，分页 page/page_size）"""
     user, err = _check_login()
     if err:
         return err
@@ -812,15 +872,23 @@ def api_coil_split_list():
         wb.add(f's.{site_filter}', *site_params)
     where, params = wb.build()
 
+    page = _pos_page_int(args.get('page'), 1)
+    page_size = _pos_page_int(args.get('page_size'), COIL_SPLIT_DEFAULT_PAGE_SIZE)
+    if page_size not in COIL_SPLIT_PAGE_SIZES:      # 白名单外一律回落 20
+        page_size = COIL_SPLIT_DEFAULT_PAGE_SIZE
+    offset = (page - 1) * page_size
+
     with get_db_connection() as db:
         cur = db.cursor()
+        cur.execute(f"SELECT COUNT(*) AS total FROM kr_coil_split s WHERE {where}", params)
+        total = int((cur.fetchone() or {}).get('total') or 0)
         cur.execute(
             f"SELECT s.*, csi.status AS csi_status, csi.documentnumber AS csi_document, "
             f"csi.errormessage AS csi_error "
             f"FROM kr_coil_split s "
             f"LEFT JOIN kr_csi_interface csi ON csi.id = s.csi_row_id "
-            f"WHERE {where} ORDER BY s.id DESC LIMIT 200",
-            params
+            f"WHERE {where} ORDER BY s.id DESC LIMIT %s OFFSET %s",
+            list(params) + [page_size, offset]
         )
         rows = cur.fetchall()
     data = []
@@ -831,7 +899,9 @@ def api_coil_split_list():
         d['reason_label'] = COIL_SPLIT_REASON_LABELS.get(d.get('reason_code'), d.get('reason_code'))
         d['created_at'] = _iso(d.get('created_at'))
         data.append(d)
-    return jsonify({'success': True, 'data': data, 'total': len(data)})
+    pages = (total + page_size - 1) // page_size
+    return jsonify({'success': True, 'data': data, 'total': total,
+                    'page': page, 'page_size': page_size, 'pages': pages})
 
 
 # ================================================================== #
