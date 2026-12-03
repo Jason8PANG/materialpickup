@@ -47,7 +47,8 @@ class TestIsJobMatl:
         kwargs = c._get_ido.call_args
         assert kwargs[0][0] == 'SLJobMatls'
         assert kwargs[1]['filter_str'] == (
-            "Job = N'J000005296' And Suffix = 0 And Item = N'H031302'")
+            "Job = N'J000005296' And Suffix = 0 And Item = N'H031302' "
+            "And JobStat IN (N'R', N'F', N'O')")
 
     def test_missing_false(self):
         c = _client()
