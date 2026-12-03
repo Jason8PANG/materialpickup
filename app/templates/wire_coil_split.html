@@ -151,6 +151,7 @@
                         <div class="d-flex align-items-center gap-1 small text-muted">
                             <span data-i18n="wire_split.page_size">每页</span>
                             <select class="form-select form-select-sm" id="pageSize" style="width:auto">
+                                <option value="10">10</option>
                                 <option value="20">20</option>
                                 <option value="50">50</option>
                                 <option value="100">100</option>
@@ -175,7 +176,7 @@ const SPLIT_LOC_DEFAULT = 'STOCK';
 let coilState = null;      // 当前查询到的卷标（含剩余量）
 let locLoaded = false;
 let splitPage = 1;         // 历史列表当前页
-let splitPageSize = 20;    // 每页条数（白名单 20/50/100/200）
+let splitPageSize = 20;    // 每页条数（白名单 10/20/50/100/200）
 let splitPages = 0;
 
 function el(id) { return document.getElementById(id); }
@@ -534,7 +535,7 @@ document.getElementById('searchBtn').addEventListener('click', applyFilters);
 // 切换每页条数 → 回第 1 页
 document.getElementById('pageSize').addEventListener('change', function () {
     const size = parseInt(this.value, 10);
-    splitPageSize = [20, 50, 100, 200].includes(size) ? size : 20;
+    splitPageSize = [10, 20, 50, 100, 200].includes(size) ? size : 20;
     splitPage = 1;
     loadList();
 });

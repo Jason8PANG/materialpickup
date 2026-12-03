@@ -141,6 +141,16 @@ def _stub_lot_tracked(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stub_job_matl(monkeypatch):
+    """默认物料都在工单 BOM 中；非 BOM / 查询异常的用例自行覆盖"""
+    csi_service._clear_job_matl_cache()
+    monkeypatch.setattr(csi_service.CSIClient, 'is_job_matl',
+                        lambda self, job, suffix, item: True)
+    yield
+    csi_service._clear_job_matl_cache()
+
+
+@pytest.fixture(autouse=True)
 def _stub_floor_lots(monkeypatch):
     """默认 Floor-Core 有 LOT-A(40+10) / LOT-B(50) 两批；返回 None 的用例自行覆盖"""
     monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
@@ -626,3 +636,73 @@ class TestRealDatabase:
                 cur.close()
             finally:
                 conn.close()
+
+
+# ====================================================================== #
+# 11. 入队前置校验：物料必须属于该工单 BOM（SLJobMatls）
+# ====================================================================== #
+class TestBomCheck:
+    def test_non_bom_item_rejected_400_and_no_write(self, client, fake_db, monkeypatch):
+        """非 BOM 物料 → 400，且不写 kr_csi_interface / kr_job_issue_batch"""
+        seen = []
+
+        def _not_bom(self, job, suffix, item):
+            seen.append((job, suffix, item))
+            return False
+
+        monkeypatch.setattr(csi_service.CSIClient, 'is_job_matl', _not_bom)
+        cur = fake_db()
+        body = dict(BODY, job='J000005296-0000', item='H031302')
+
+        resp = _post(client, body)
+
+        assert resp.status_code == 400, resp.get_json()
+        data = resp.get_json()
+        assert data['success'] is False
+        assert data['error'] == '物料 H031302 不属于工单 J000005296-0000 的 BOM，拒绝发料'
+        # job 后缀按同步器同一套规则拆开
+        assert seen == [('J000005296', '0000', 'H031302')]
+        # 未触达任何写库语句
+        assert cur.executed == []
+
+    def test_bom_item_passes(self, client, fake_db):
+        """BOM 物料 → 正常入队 201"""
+        cur = fake_db()
+        resp = _post(client)
+        assert resp.status_code == 201, resp.get_json()
+        assert len(_line_inserts(cur)) == 2
+
+    def test_query_error_passes_through_with_warning(self, client, fake_db, monkeypatch, caplog):
+        """BOM 查询异常 → 放行（201），并有 warning 留痕"""
+        def _boom(self, job, suffix, item):
+            raise RuntimeError('IDO down')
+
+        monkeypatch.setattr(csi_service.CSIClient, 'is_job_matl', _boom)
+        cur = fake_db()
+        with caplog.at_level('WARNING'):
+            resp = _post(client)
+
+        assert resp.status_code == 201, resp.get_json()
+        assert len(_line_inserts(cur)) == 2
+        assert any('BOM 校验异常' in r.message for r in caplog.records)
+
+    def test_unknown_result_passes_through(self, client, fake_db, monkeypatch):
+        """is_job_matl 返回 None（查询失败）→ 放行"""
+        monkeypatch.setattr(csi_service.CSIClient, 'is_job_matl',
+                            lambda self, job, suffix, item: None)
+        resp = _post(client)
+        assert resp.status_code == 201, resp.get_json()
+
+    def test_check_happens_before_window_and_allocation(self, client, fake_db, monkeypatch):
+        """BOM 校验在防重窗口之前：非 BOM 时不查窗口、不查批次库存"""
+        def _boom(*a, **kw):
+            raise AssertionError('非 BOM 物料不应查窗口/批次')
+
+        monkeypatch.setattr(csi_service.CSIClient, 'is_job_matl',
+                            lambda self, job, suffix, item: False)
+        monkeypatch.setattr(alloc, 'find_recent_batch', _boom)
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict', _boom)
+        cur = fake_db()
+        resp = _post(client)
+        assert resp.status_code == 400, resp.get_json()
+        assert cur.executed == []

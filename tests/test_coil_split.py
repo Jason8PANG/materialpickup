@@ -243,7 +243,7 @@ class TestSplitListPaging:
         assert body['page'] == 2 and body['pages'] == 2 and len(body['data']) == 5
         assert cur.executed[-1][1][-2:] == [20, 20]
 
-    @pytest.mark.parametrize('size', [50, 100, 200])
+    @pytest.mark.parametrize('size', [10, 50, 100, 200])
     def test_page_size_whitelist_ok(self, client, login_as_warehouse, fake_db, size):
         cur = fake_db(split_total=1, split_rows=self._rows(1))
         body = client.get(f'/api/wire/coil-split?page_size={size}').get_json()
@@ -256,6 +256,15 @@ class TestSplitListPaging:
         body = client.get(f'/api/wire/coil-split?page_size={size}').get_json()
         assert body['page_size'] == 20
         assert cur.executed[-1][1][-2:] == [20, 0]
+
+    def test_page_size_10_meta(self, client, login_as_warehouse, fake_db):
+        """每页 10 条：返回 10 条，total/pages 按 10 计算"""
+        cur = fake_db(split_total=25, split_rows=self._rows(10))
+        body = client.get('/api/wire/coil-split?page_size=10').get_json()
+        assert body['page_size'] == 10
+        assert body['total'] == 25 and body['pages'] == 3
+        assert len(body['data']) == 10
+        assert cur.executed[-1][1][-2:] == [10, 0]
 
     def test_pages_is_ceil(self, client, login_as_warehouse, fake_db):
         fake_db(split_total=25, split_rows=self._rows(20))

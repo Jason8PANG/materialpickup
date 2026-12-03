@@ -1235,6 +1235,16 @@ MAX_DOC_LEN = 12                      # documentnumber 列 VARCHAR(12)，CSI 硬
 JOB_ISSUE_ACTIVE_STATUS = ('PENDING', 'QUEUED', 'SUBMITTING', 'SUCCESS')
 
 
+def _split_job_ref(job):
+    """工单号拆 job + suffix，与同步器 app.csi_sync_worker._split_job 同一套规则：
+
+    'J000005296-0000' → ('J000005296', '0000')；不符合「-后 1~4 位纯数字」时原样返回 job、
+    suffix=None（由 CSI 平台判定）。
+    """
+    from app.csi_sync_worker import _split_job
+    return _split_job(job)
+
+
 def _job_issue_traceid(job, item):
     """JI{job}-{item}-{uuid12}，整体不超过 128（超长时截断物料号，保留唯一后缀）"""
     tail = '-' + uuid.uuid4().hex[:12]
@@ -1317,6 +1327,9 @@ def ext_create_job_issue():
         等仓库转移库存后点「重发」。
     幂等：同 站点+job+item 在 5 分钟内已「成功入队」（allocated/partial/succeeded）→
           200 duplicated，不重复入队；失败记录不挡，允许立即重试。人工重发不受此限制。
+    BOM 校验：入参校验通过后、防重窗口与批次分配之前，先查 SLJobMatls 确认 item 属于该工单
+          BOM；不属于 → 400 拒绝（不写 kr_csi_interface / kr_job_issue_batch）；
+          查询异常 → warning 后放行（不误挡）。结论缓存 300 秒。
     落库：warehouse 按站点映射（Config.CSI_WAREHOUSE_MAP），
           to_location 固定 Config.CSI_TO_LOCATION（同步器作为 location 提交）。
     """
@@ -1372,6 +1385,25 @@ def ext_create_job_issue():
 
     try:
         site_client = CSIClient(site)
+        # 入队前置校验：物料必须属于该工单 BOM（SLJobMatls）。
+        # 非 BOM 物料在 CSI 提交时必然失败（「未找到工单物料」），故入队前直接 400 拒绝；
+        # 查询异常则放行（宽松原则：宁可不误挡），仅留 warning 痕迹。
+        job_base, job_suffix = _split_job_ref(job)
+        try:
+            is_bom_matl = site_client.is_job_matl(job_base, job_suffix, item)
+        except Exception as e:          # 兜底：校验本身异常一律放行
+            logger.warning('job-issue BOM 校验异常 job=%s item=%s，放行: %s', job, item, e)
+            is_bom_matl = None
+        if is_bom_matl is False:
+            logger.warning('job-issue 拒绝入队：物料 %s 不属于工单 %s 的 BOM', item, job)
+            return jsonify({
+                'success': False,
+                'error': f'物料 {item} 不属于工单 {job} 的 BOM，拒绝发料',
+            }), 400
+        if is_bom_matl is None:
+            logger.warning('job-issue 无法确认物料 %s 是否属于工单 %s 的 BOM（查询失败），'
+                           '本次放行', item, job)
+
         tracked = site_client.is_lot_tracked(item)
         if tracked is None:
             logger.warning('job-issue 无法确认 item=%s 是否批号跟踪（CSI 查询失败），'

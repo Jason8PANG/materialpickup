@@ -41,6 +41,20 @@ _TOKEN_REFRESH_MARGIN = 60  # 提前 60 秒视为过期，避免用到临界 tok
 _LOT_TRACKED_CACHE: dict = {}
 _LOT_TRACKED_CACHE_MAX = 5000  # 超过上限直接清空（量小，不引入 LRU）
 
+# ---------------------------------------------------------------------- #
+#  SLJobMatls「物料是否属于该工单 BOM」进程级缓存（job-issue 入队前置校验用）
+#  key = (siteref, job, suffix, item)，value = (is_bom_matl, fetched_at)。
+#  只缓存「是/不是」结论；查询异常不入缓存（异常时调用方放行，不能固化误判）。
+# ---------------------------------------------------------------------- #
+_JOB_MATL_CACHE: dict = {}
+_JOB_MATL_CACHE_MAX = 5000
+_JOB_MATL_TTL_SECONDS = 300
+
+
+def _clear_job_matl_cache() -> None:
+    """清空工单 BOM 物料缓存（供测试使用）"""
+    _JOB_MATL_CACHE.clear()
+
 
 def _clear_lot_tracked_cache() -> None:
     """清空 LotTracked 缓存（供测试使用）"""
@@ -420,6 +434,47 @@ class CSIClient:
         except Exception as e:
             logger.error(f"[CSI] get_job_matl_backflush error job={job} suffix={suffix} item={item}: {e}")
             return None
+
+    def is_job_matl(self, job: str, suffix, item: str) -> bool | None:
+        """校验 item 是否属于工单 job/suffix 的 BOM（IDO SLJobMatls）。
+
+        返回 True=属于 BOM；False=不属于（调用方应拒绝发料）；None=查询失败（调用方应放行，
+        沿用「宁可放过也不误挡」的宽松原则）。
+        结论按 (siteref, job, suffix, item) 缓存 300 秒；异常结果不缓存。
+        """
+        job = str(job or '').strip()
+        item = str(item or '').strip()
+        if not job or not item:
+            return None
+        try:
+            suffix_val = int(suffix) if suffix not in (None, '') else 0
+        except (TypeError, ValueError):
+            suffix_val = 0
+
+        key = (self._siteref, job, suffix_val, item)
+        now = time.time()
+        hit = _JOB_MATL_CACHE.get(key)
+        if hit and now - hit[1] < _JOB_MATL_TTL_SECONDS:
+            logger.debug('[CSI] is_job_matl 缓存命中 %s → %s', key, hit[0])
+            return hit[0]
+
+        try:
+            filter_str = (
+                f"Job = N'{job}' And Suffix = {suffix_val} And Item = N'{item}'"
+            )
+            records = self._get_ido('SLJobMatls',
+                                    properties=['Job', 'Suffix', 'Item'],
+                                    filter_str=filter_str)
+            exists = bool(records)
+        except Exception as e:
+            logger.warning('[CSI] is_job_matl 查询失败 job=%s suffix=%s item=%s，'
+                           '本次按放行处理: %s', job, suffix_val, item, e)
+            return None
+
+        if len(_JOB_MATL_CACHE) >= _JOB_MATL_CACHE_MAX:
+            _JOB_MATL_CACHE.clear()
+        _JOB_MATL_CACHE[key] = (exists, now)
+        return exists
 
     def clear_job_matl_backflush(self, job: str, suffix, item: str) -> tuple[bool, str]:
         """
