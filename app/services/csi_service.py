@@ -2,6 +2,7 @@
 Infor CSI IDO API 轻量客户端
 用于工单验证、物料验证和库存查询
 """
+import os
 import time
 import threading
 import httpx
@@ -46,6 +47,10 @@ _LOT_TRACKED_CACHE_MAX = 5000  # 超过上限直接清空（量小，不引入 L
 #  key = (siteref, job, suffix, item)，value = (is_bom_matl, fetched_at)。
 #  只缓存「是/不是」结论；查询异常不入缓存（异常时调用方放行，不能固化误判）。
 # ---------------------------------------------------------------------- #
+# 是否把已关闭工单（JobStat='C'）的 BOM 也纳入校验。
+# 默认关闭：只查 R/F/O，接口更快；若需对已关闭工单补料，设 CSI_JOB_MATL_INCLUDE_CLOSED=1。
+_INCLUDE_CLOSED_JOBS = str(os.environ.get('CSI_JOB_MATL_INCLUDE_CLOSED', '0')).strip().lower() in ('1','true','yes','y')
+
 _JOB_MATL_CACHE: dict = {}
 _JOB_MATL_CACHE_MAX = 5000
 _JOB_MATL_TTL_SECONDS = 300
@@ -459,13 +464,27 @@ class CSIClient:
             return hit[0]
 
         try:
+            # 只查在产工单的 BOM 行。CSI 实测 JobStat 取值以 R=Released 为主
+            # （F=Firm / O=Open 一并兼容），C=Closed 的行数据量大且极少需要发料。
             filter_str = (
-                f"Job = N'{job}' And Suffix = {suffix_val} And Item = N'{item}'"
+                f"Job = N'{job}' And Suffix = {suffix_val} And Item = N'{item}' "
+                f"And JobStat IN (N'R', N'F', N'O')"
             )
             records = self._get_ido('SLJobMatls',
                                     properties=['Job', 'Suffix', 'Item'],
                                     filter_str=filter_str)
             exists = bool(records)
+            if not exists and _INCLUDE_CLOSED_JOBS:
+                # 可选兜底（默认关闭）：已关闭工单（JobStat='C'）补料场景。
+                # 开启后「非 BOM 物料」也会多查一次，接口整体变慢约 2 倍，仅在确实
+                # 需要对已关闭工单发料时才打开（环境变量 CSI_JOB_MATL_INCLUDE_CLOSED=1）。
+                fallback = (
+                    f"Job = N'{job}' And Suffix = {suffix_val} And Item = N'{item}'"
+                )
+                records = self._get_ido('SLJobMatls',
+                                        properties=['Job', 'Suffix', 'Item'],
+                                        filter_str=fallback)
+                exists = bool(records)
         except Exception as e:
             logger.warning('[CSI] is_job_matl 查询失败 job=%s suffix=%s item=%s，'
                            '本次按放行处理: %s', job, suffix_val, item, e)
