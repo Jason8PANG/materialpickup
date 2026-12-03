@@ -772,9 +772,17 @@ class TestFloorCoreQtyGate:
         assert 'Floor-Core 可用数量 0 不足' in body['error']
         assert body['floor_core_qty'] == 0.0
 
-    def test_equal_quantity_rejected(self, client, fake_db, monkeypatch):
+    def test_equal_quantity_passes(self, client, fake_db, monkeypatch):
+        """刚好等于可用量放行（正好用完是允许的）"""
         monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
                             lambda self, item: 68.0)
+        fake_db()
+        assert _post(client, dict(BODY, quantity=68)).status_code == 201
+
+    def test_exceed_by_tiny_amount_rejected(self, client, fake_db, monkeypatch):
+        """只要超过哪怕一点点就拒"""
+        monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
+                            lambda self, item: 67.999)
         fake_db()
         assert _post(client, dict(BODY, quantity=68)).status_code == 400
 

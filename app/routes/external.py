@@ -1466,7 +1466,8 @@ def ext_create_job_issue():
                 req_qty = float(quantity)
             except (TypeError, ValueError):
                 req_qty = None
-            if req_qty is not None and req_qty >= floor_qty:
+            # 等于可用量放行（刚好用完是允许的），只有「超过」才拒绝
+            if req_qty is not None and req_qty > floor_qty:
                 logger.warning('job-issue 拒绝入队：Floor-Core 可用量不足 item=%s 申请=%s 可用=%s',
                                item, req_qty, floor_qty)
                 return jsonify({
