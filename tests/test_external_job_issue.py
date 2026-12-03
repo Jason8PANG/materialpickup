@@ -151,6 +151,13 @@ def _stub_job_matl(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stub_floor_core_total(monkeypatch):
+    """默认 Floor-Core 总可用量充足；方案A（不足即拒）的用例自行覆盖"""
+    monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
+                        lambda self, item: 999999.0)
+
+
+@pytest.fixture(autouse=True)
 def _stub_floor_lots(monkeypatch):
     """默认 Floor-Core 有 LOT-A(40+10) / LOT-B(50) 两批；返回 None 的用例自行覆盖"""
     monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
@@ -751,3 +758,35 @@ class TestBomCheck:
         resp = _post(client)
         assert resp.status_code == 400, resp.get_json()
         assert cur.executed == []
+
+class TestFloorCoreQtyGate:
+    """方案A：外部提交量 >= Floor-Core 可用总量时直接拒绝（含可用为 0）"""
+
+    def test_zero_available_rejected(self, client, fake_db, monkeypatch):
+        monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
+                            lambda self, item: 0.0)
+        fake_db()
+        resp = _post(client, dict(BODY, quantity=68))
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert 'Floor-Core 可用数量 0 不足' in body['error']
+        assert body['floor_core_qty'] == 0.0
+
+    def test_equal_quantity_rejected(self, client, fake_db, monkeypatch):
+        monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
+                            lambda self, item: 68.0)
+        fake_db()
+        assert _post(client, dict(BODY, quantity=68)).status_code == 400
+
+    def test_less_than_available_passes(self, client, fake_db, monkeypatch):
+        monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty',
+                            lambda self, item: 100.0)
+        fake_db()
+        assert _post(client, dict(BODY, quantity=68)).status_code == 201
+
+    def test_query_error_passes_through(self, client, fake_db, monkeypatch):
+        def boom(self, item):
+            raise RuntimeError('CSI timeout')
+        monkeypatch.setattr(csi_service.CSIClient, 'get_floor_core_total_qty', boom)
+        fake_db()
+        assert _post(client, dict(BODY, quantity=68)).status_code == 201

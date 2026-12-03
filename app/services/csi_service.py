@@ -799,6 +799,32 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_floor_core_qty error item={item} lot={lot}: {e}")
             return None
 
+    def get_floor_core_total_qty(self, item: str) -> float | None:
+        """该物料在所有 Floor-* 库位的可用总量（已排除 MRB 与 QtyOnHand<=0）。
+
+        供 job-issue 入队前校验：外部提交量 >= 该值即拒绝，避免把车间线边库吃空。
+        查询失败 / 无数据 → 返回 None（调用方按「无法确认」放行，不误挡）。
+        """
+        try:
+            item = (item or '').strip()
+            if not item:
+                return None
+            rows = self.get_item_lots(item, exclude_floor=False)
+            if not isinstance(rows, list):
+                return None
+            total = 0.0
+            for r in rows:
+                if 'floor' not in str(r.get('loc') or '').lower():
+                    continue
+                try:
+                    total += float(r.get('qty_on_hand') or 0)
+                except (TypeError, ValueError):
+                    continue
+            return round(total, 4)
+        except Exception as e:
+            logger.warning('[CSI] get_floor_core_total_qty 查询失败 item=%s: %s', item, e)
+            return None
+
     def get_lot_loc_qty(self, item: str, lot: str, loc: str | None = None) -> dict | None:
         """查某物料某批号在指定库位（loc 为空则汇总全部库位）的非 MRB 存货。
 

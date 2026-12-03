@@ -695,6 +695,18 @@ def csi_alert_production_semantics(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _default_floor_core_qty(monkeypatch):
+    """job-issue 入队前会校验 Floor-Core 可用量；单测不应依赖真实 CSI 库存。
+
+    默认给一个足够大的值（放行），需要精确验证 Floor-Core 校验的用例
+    自行 monkeypatch 覆盖即可。
+    """
+    from app.services.csi_service import CSIClient
+    monkeypatch.setattr(CSIClient, 'get_floor_core_total_qty',
+                        lambda self, item: 999999.0, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_email(monkeypatch):
     """测试绝不发真实邮件。
 

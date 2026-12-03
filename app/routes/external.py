@@ -1453,6 +1453,29 @@ def ext_create_job_issue():
             logger.warning('job-issue 无法确认物料 %s 是否属于工单 %s 的 BOM（查询失败），'
                            '本次放行', item, job)
 
+        # Floor-Core 可用量校验：外部提交量 >= 车间线边库可用总量时拒绝，
+        # 避免一次把线边库吃空（应走物料看板向仓库申请补料）。
+        # 查询失败 → 无法确认，放行（不误挡正常发料）。
+        try:
+            floor_qty = site_client.get_floor_core_total_qty(item)
+        except Exception as e:
+            logger.warning('job-issue Floor-Core 可用量查询异常 item=%s，放行: %s', item, e)
+            floor_qty = None
+        if floor_qty is not None:
+            try:
+                req_qty = float(quantity)
+            except (TypeError, ValueError):
+                req_qty = None
+            if req_qty is not None and req_qty >= floor_qty:
+                logger.warning('job-issue 拒绝入队：Floor-Core 可用量不足 item=%s 申请=%s 可用=%s',
+                               item, req_qty, floor_qty)
+                return jsonify({
+                    'success': False,
+                    'error': (f'Floor-Core 可用数量 {floor_qty:g} 不足（本次提交 {req_qty:g}），'
+                              f'请通过物料看板向仓库提交申请'),
+                    'floor_core_qty': floor_qty,
+                }), 400
+
         tracked = site_client.is_lot_tracked(item)
         if tracked is None:
             logger.warning('job-issue 无法确认 item=%s 是否批号跟踪（CSI 查询失败），'
