@@ -15,6 +15,7 @@ Base：/api/external/
   GET  /api/external/cutting-check?job_order=   首末件检查查询
   POST /api/external/cutting-check              首末件检查登记（公差校验+force）
   GET  /api/external/cutting-ref?job_order=&part_number=  裁剪参数查询
+  GET  /api/external/item-stock/<part>          按库位实时库存（含批次明细，默认排除 Non-Nettable）
   POST /api/external/minpack-request            创建最小包装申请单（X-API-Key + X-Site-Ref）
   GET  /api/external/minpack-request/<id>       查询最小包装申请单状态（仅 minpack，站点隔离）
   POST /api/external/job-issue                  工单发料（写 kr_csi_interface，由同步器提交 sl-job-issue）
@@ -986,6 +987,50 @@ def ext_part_stock(part):
         'floor_locations': floor_locations,
         'other_locations': other_locations,
     }
+    return jsonify({'success': True, 'data': data})
+
+
+# ================================================================== #
+#  按库位实时库存查询（逐库位 + 批次明细，可排除 Non-Nettable）
+# ================================================================== #
+@external_bp.route('/api/external/item-stock/<part>', methods=['GET'])
+def ext_item_stock(part):
+    """按库位返回物料实时库存（每个库位一行 + 该库位的批次明细）。
+
+    与 `ext_part_stock`（§12.12）的区别：
+      - 不把库位粗分成 floor/other，而是**逐库位**返回，qty 按库位聚合；
+      - 排除 **Non-Nettable** 库位（CSI 的 `MrbFlag=1`），被排除的量单列在 `excluded`；
+      - **floor* 车间库位保留**在 `locations`（与 `is_usable_source_loc` 不同）。
+
+    数据源：实时 IDO `ue_NAI_SLLotLocs`（CSIClient.get_item_locations）。
+    query：`exclude_non_netable` 默认 1；传 0 则包含 non-netable，`excluded` 为空。
+    """
+    err = _check_api_key()
+    if err:
+        return err
+    site = _require_site()
+    if isinstance(site, tuple):
+        return site
+    part = (part or '').strip()
+    if not part:
+        return jsonify({'success': False, 'error': '物料号必填'}), 400
+
+    raw_flag = (request.args.get('exclude_non_netable') or '1').strip().lower()
+    exclude_non_netable = raw_flag not in ('0', 'false', 'no', 'n')
+
+    try:
+        client = CSIClient(siteref=site)
+        data = client.get_item_locations(part, exclude_non_netable=exclude_non_netable)
+    except Exception as e:
+        logger.error('[ext] item-stock 查询失败 item=%s site=%s: %s', part, site, e)
+        return jsonify({'success': False, 'error': f'CSI 实时库存查询失败: {e}'}), 502
+
+    logger.info(
+        '[ext] item-stock item=%s site=%s exclude_non_netable=%s 库位数=%d 排除库位数=%d 合计=%s',
+        part, site, exclude_non_netable,
+        len(data.get('locations') or []), len(data.get('excluded') or []),
+        data.get('total_qty'),
+    )
     return jsonify({'success': True, 'data': data})
 
 

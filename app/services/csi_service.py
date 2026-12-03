@@ -113,6 +113,14 @@ def is_usable_source_loc(loc, non_netable=None) -> bool:
     return True
 
 
+def _lots_payload(lots: dict) -> list:
+    """把 {lot: qty} 转成 [{'lot','qty'}]，按数量倒序、批号升序稳定排序"""
+    return [
+        {'lot': lot, 'qty': round(qty, 4)}
+        for lot, qty in sorted(lots.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+
 class CSIClient:
     """
     轻量版 Infor CSI / IDO Request Service 客户端（OAuth2 认证）。
@@ -927,6 +935,112 @@ class CSIClient:
         except Exception as e:
             logger.error(f"[CSI] get_lot_stock error item={item}: {e}")
             return None
+
+    def get_item_locations(self, item: str, exclude_non_netable: bool = True) -> dict:
+        """按库位聚合的实时库存（含每个库位的批次明细）。
+
+        数据源 IDO `ue_NAI_SLLotLocs`（批次级余额表，SLItemLocs 没有 Lot 属性）。
+        properties 含 MrbFlag：CSI 侧 Non-Nettable 就是用 MrbFlag 表达的
+        （业务确认，见 `is_usable_source_loc` 注释）。filter 只做
+        `Item = N'..' And QtyOnHand > 0`，**不在服务端过滤 MrbFlag**，以便把被排除的
+        量也统计出来给调用方对账。
+
+        与 `is_usable_source_loc` 的关键区别：**floor* 车间库位照样返回**
+        （用户要看车间在制库存），只有 MrbFlag=1 的库位被排除。
+
+        Args:
+            item: 物料号
+            exclude_non_netable: True（默认）把 MrbFlag=1 的库位放进 `excluded`；
+                False 则全部并入 `locations`，`excluded` 为空。
+
+        Returns:
+            {
+              'item': str, 'unit': str|None, 'total_qty': float,
+              'locations': [{'loc','qty','non_netable','lots':[{'lot','qty'}]}],  # qty 倒序
+              'excluded':  [{'loc','qty','lots':[...]}],                          # qty 倒序
+            }
+            同一 (loc, lot) 的多行会合并累加。
+
+        Raises:
+            Exception: 查询异常一律向上抛（由路由层转 502），不静默返回空结构。
+        """
+        item = (item or '').strip()
+        if not item:
+            raise ValueError('物料号必填')
+
+        filter_str = f"Item = N'{item}' And QtyOnHand > 0"
+        props = ["Item", "Lot", "Loc", "QtyOnHand", "ItemUM", "Whse", "MrbFlag"]
+        records = self._get_ido("ue_NAI_SLLotLocs", properties=props, filter_str=filter_str)
+
+        unit = None
+        # loc -> {'net': {lot: qty}, 'non': {lot: qty}}
+        buckets: dict[str, dict] = {}
+        for r in records:
+            loc = str(r.get("Loc") or "").strip()
+            if not loc:
+                continue
+            try:
+                qty = float(r.get("QtyOnHand") or 0)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                continue
+            unit = unit or (str(r.get("ItemUM") or "").strip() or None)
+            kind = 'non' if _to_bool(r.get("MrbFlag")) else 'net'
+            bucket = buckets.setdefault(loc, {'net': {}, 'non': {}})
+            lot = str(r.get("Lot") or "").strip()
+            bucket[kind][lot] = round(bucket[kind].get(lot, 0.0) + qty, 4)
+
+        locations: list[dict] = []
+        excluded: list[dict] = []
+        for loc, bucket in buckets.items():
+            net_lots, non_lots = bucket['net'], bucket['non']
+            net_qty = round(sum(net_lots.values()), 4)
+            non_qty = round(sum(non_lots.values()), 4)
+
+            if net_qty > 0:
+                locations.append({
+                    'loc': loc,
+                    'qty': net_qty,
+                    'non_netable': False,
+                    'lots': _lots_payload(net_lots),
+                })
+
+            if non_qty <= 0:
+                continue
+            if exclude_non_netable:
+                excluded.append({
+                    'loc': loc,
+                    'qty': non_qty,
+                    'lots': _lots_payload(non_lots),
+                })
+            else:
+                # 不排除：同一库位的净值/非净值批次合并成一条
+                merged = dict(non_lots)
+                for lot, q in net_lots.items():
+                    merged[lot] = round(merged.get(lot, 0.0) + q, 4)
+                locations.append({
+                    'loc': loc,
+                    'qty': round(net_qty + non_qty, 4),
+                    # 整条库位都是 non-netable 时才标记（混合库位以净值部分为准）
+                    'non_netable': net_qty <= 0,
+                    'lots': _lots_payload(merged),
+                })
+
+        locations.sort(key=lambda x: (-x['qty'], x['loc']))
+        excluded.sort(key=lambda x: (-x['qty'], x['loc']))
+
+        if unit is None:
+            # 无库存行时也尽量给出单位，便于调用方展示（不阻断，失败即 None）
+            unit = self.get_item_unit(item)
+
+        return {
+            'item': item,
+            'unit': unit,
+            'total_qty': round(sum(x['qty'] for x in locations), 4),
+            'locations': locations,
+            'excluded': excluded,
+        }
 
     def get_locations(self) -> list[str]:
         """实时库位列表（供卷标拆分的目标库位下拉）。

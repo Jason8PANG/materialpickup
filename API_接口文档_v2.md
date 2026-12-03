@@ -788,7 +788,7 @@
 
 ---
 
-## 12. 外部集成接口（external.py · 14 接口）
+## 12. 外部集成接口（external.py · 17 接口）
 
 > **服务对象**：naiwiptrack / production-tracking 等外部系统（替代其直连物料领取库）。
 > **认证**：请求头 `X-API-Key`（默认 `NAI-WIPTRACK-2026`，env `EXTERNAL_API_KEY`）。见 1.5。
@@ -909,6 +909,34 @@
   - `200` `{success:true, duplicated:true, id, message:"已存在相同发料记录，未重复入队"}`
   - `400` `缺少必填项：job|item|unit|submitter`（**不再包含 lot**）/ `quantity 必须为数字且大于0`
 
+### 12.15 按库位实时库存查询（逐库位 + 批次明细，默认排除 Non-Nettable，新增）
+`GET /api/external/item-stock/<part>`
+- 鉴权：请求头 `X-API-Key` + `X-Site-Ref`（复用 `_check_api_key` / `_require_site`，规则同 §1.5）；缺/错 Key → 401，站点缺失/无效 → 400。
+- 数据源：**实时** IDO `ue_NAI_SLLotLocs`（`CSIClient.get_item_locations`），filter 仅 `Item = N'<part>' And QtyOnHand > 0`，**MrbFlag 在本地过滤**（便于统计被排除量）。
+- query：`exclude_non_netable`，默认 `1`；传 `0`（或 `false/no/n`）则包含 non-netable，`excluded` 为空、全部并入 `locations`，`total_qty` 随之变大。
+- **排除规则（与 §12.12 `part-stock`、与 `is_usable_source_loc` 的区别）**：
+  - 只排除 **Non-Nettable 库位**，CSI 侧即 `MrbFlag=1`（`ue_NAI_SLLotLocs` 无独立 NonNetable 字段，业务已确认用 MrbFlag）；
+  - **floor\* 车间库位（Floor-Core / FLoor-Core / FLOOR-CORE 等）照常返回**——调用方要看车间在制库存；
+  - 被排除的库位单列在 `excluded`，便于对账（`total_qty + Σexcluded.qty` = CSI 该物料 QtyOnHand>0 的全部量）。
+- 响应 `data`：`item` / `unit` / `total_qty`（= 各 `locations[].qty` 之和）/ `locations[]` / `excluded[]`，两者均按 `qty` 倒序；同一 `(loc, lot)` 多行合并累加。
+  - `locations[]`：`loc` / `qty` / `non_netable`（默认口径恒为 `false`）/ `lots[]`（`lot`/`qty`）；
+  - `excluded[]`：`loc` / `qty` / `lots[]`。
+- 物料号为空 → 400；CSI 异常 → `502 {"success":false,"error":"CSI 实时库存查询失败: <原因>"}`（不静默返回空）。
+- 响应样例（site=310，`K000044`，实测）：
+  ```json
+  {"success":true,"data":{"item":"K000044","unit":"EA","total_qty":6195.0,
+   "locations":[
+     {"loc":"RM-A084-3","qty":3642.0,"non_netable":false,
+      "lots":[{"lot":"202611090000020","qty":2500.0},{"lot":"202610200000009","qty":1047.0},{"lot":"202510040000028","qty":95.0}]},
+     {"loc":"STOCK","qty":2500.0,"non_netable":false,"lots":[{"lot":"202612010000104","qty":2500.0}]},
+     {"loc":"FLOOR-Core","qty":53.0,"non_netable":false,
+      "lots":[{"lot":"202609090000036","qty":31.0},{"lot":"202608110000029","qty":12.0},{"lot":"202610200000009","qty":10.0}]}],
+   "excluded":[
+     {"loc":"MRB-Q-1-3-1","qty":1365.0,"lots":[{"lot":"202606030000004","qty":350.0},{"lot":"202606220000008","qty":265.0}]},
+     {"loc":"MRB-Q-1-3-3","qty":104.0,"lots":[{"lot":"202609090000036","qty":61.0}]}]}}
+  ```
+  同物料加 `?exclude_non_netable=0` → `total_qty=7664.0`、`excluded=[]`，`MRB-Q-1-3-1/3-3` 并入 `locations` 且 `non_netable=true`。
+
 ## 13. 系统管理（admin.py · 12 接口）
 
 权限分两级：角色映射与站点打印机**仅 `admin`**（`check_admin`，其他角色 403「权限不足」）；日志查询**登录即可**。
@@ -990,9 +1018,9 @@
 | validate.py | 4 | §9.1~9.4 | ✅ |
 | cutting.py | 9 | §10.1~10.9 | ✅ |
 | wire.py | 18 | §11.1~11.18 | ✅ |
-| external.py | 13 | §12.1~12.13 | ✅ |
+| external.py | 17 | §12.1~12.15 | ✅ |
 | admin.py | 12 | §13.1~13.12 | ✅ |
-| **合计** | **114** | — | ✅ |
+| **合计** | **118** | — | ✅ |
 
 **2026-09-10 增补的 5 条接口索引**（均已计入上表）：
 
