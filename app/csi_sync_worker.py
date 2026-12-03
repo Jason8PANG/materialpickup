@@ -1034,7 +1034,7 @@ def _send_failure_alert(row, retry, reason):
 
 
 # ====================================================================== #
-#  sl-job-issue 串行锁 + 提交前 Floor-Core 批次库存校验
+#  sl-job-issue 串行锁 + 提交前按实际库位（to_location）的批次库存校验
 # ====================================================================== #
 # 生产是 gunicorn -w 4（多进程），进程内锁无效，必须用 MySQL 命名锁。
 # 粒度：站点 + 物料——同一物料的多个批次行（同一次申请拆出来的 line_seq 1..N）
@@ -1053,6 +1053,9 @@ def floor_core_snapshot(site, item):
 
     get_item_lots 返回的是「每个 loc 一行」，这里按 lot 聚合并只统计 floor 库位。
     **查询失败返回 None**（不能把查询失败当成「没有库存」把行全部判失败）。
+
+    注意：提交前校验已改用 location_snapshot（按 to_location 核对），
+    本函数保留给仍按 Floor-Core 口径统计的场景，勿删。
     """
     if not site or not item:
         return None
@@ -1075,11 +1078,70 @@ def _qty_text(value):
     return str(int(qty)) if qty.is_integer() else str(round(qty, 4))
 
 
-def check_floor_available(repo, row, snapshot, stats):
-    """提交前校验：本行 lot 在 Floor-Core 的剩余量是否够。
+def location_snapshot(site, item):
+    """该物料**全部库位**的批次剩余量快照（每个 item 只查一次 CSI）。
 
-    - lot 为空（缺口行）→ 放行，交给现有流程（CSI 会拒，按失败转人工）；
+    业务事实：EA 单位的物料通常不进 Floor-Core（散放在 RM-xx 货架），
+    所以提交前校验不能只认 floor 库位，必须能按行上的实际库位（to_location）核对。
+
+    返回：
+      {
+        'by_lot': {lot: 该 lot 全库位合计 qty},
+        'by_loc': {(lot, loc_lower): 该库位该批次 qty},
+        'raw':    get_item_lots_strict 原始行,
+      }
+    loc 统一 strip().lower() 做 key，避免 'Floor-Core' / 'floor-core' 大小写差异。
+    **查询失败返回 None**（不能把查询失败当成「没有库存」把行全部判失败）。
+    """
+    if not site or not item:
+        return None
+    try:
+        rows = CSIClient(site).get_item_lots_strict(item)
+    except Exception as e:
+        logger.warning('CSI 同步：查询批次库存异常 site=%s item=%s: %s', site, item, e)
+        return None
+    if not isinstance(rows, list):
+        # None / 非列表（替身或异常实现）：按「查不到」处理，不阻断同步
+        return None
+    by_lot, by_loc = {}, {}
+    for r in rows or []:
+        lot = str(r.get('lot') or '').strip()
+        loc = str(r.get('loc') or '').strip()
+        if not lot or not loc:
+            continue
+        try:
+            qty = float(r.get('qty_on_hand') or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        by_lot[lot] = by_lot.get(lot, 0.0) + qty
+        key = (lot, loc.lower())
+        by_loc[key] = by_loc.get(key, 0.0) + qty
+    return {'by_lot': by_lot, 'by_loc': by_loc, 'raw': rows}
+
+
+def _deduct_snapshot(snapshot, lot, to_loc, qty):
+    """校验通过后在内存快照扣减：by_lot 与（命中时）by_loc 都要扣，同组后续行看到余量"""
+    by_lot = snapshot.get('by_lot') or {}
+    by_loc = snapshot.get('by_loc') or {}
+    if by_lot.get(lot) is not None:
+        by_lot[lot] = by_lot[lot] - qty
+    if to_loc:
+        key = (lot, to_loc.lower())
+        if by_loc.get(key) is not None:
+            by_loc[key] = by_loc[key] - qty
+
+
+def check_location_available(repo, row, snapshot, stats):
+    """提交前校验：本行 lot 在**行上库位（to_location）**的剩余量是否够。
+
     - 快照为 None（查询失败）→ 放行，不因查不到库存阻断同步；
+    - lot 为空（缺口行）→ 放行，交给现有流程（CSI 会拒，按失败转人工）；
+    - to_location 非空：先按 (lot, 库位) 精确核对；
+        未命中（该库位没有这个批次）→ 退一步按该 lot 全库位合计核对，
+        合计够就放行并 warn（料散放在别的库位，别把真实库存判成 0）；
+    - to_location 为空：按该 lot 全库位合计核对；
     - 够 → 放行并在内存快照里扣减（同组后续行看到扣减后的余量）；
     - 不够 → 该行直接判失败（不提交），同组其他行继续。
     """
@@ -1091,14 +1153,43 @@ def check_floor_available(repo, row, snapshot, stats):
     qty = _quantity(row.get('quantity'))
     if qty is None or qty <= 0:
         return True
-    avail = snapshot.get(lot)
-    if avail is None or avail + 1e-9 < qty:
-        _fail(repo, row,
-              f'Floor-Core 该批次可用量不足（需 {_qty_text(qty)}，'
-              f'可用 {_qty_text(avail if avail is not None else 0)}）', stats)
-        return False
-    snapshot[lot] = avail - qty
-    return True
+
+    by_lot = snapshot.get('by_lot') or {}
+    by_loc = snapshot.get('by_loc') or {}
+    to_loc = str(row.get('to_location') or '').strip()
+    total = by_lot.get(lot)
+
+    if not to_loc:
+        if total is None or total + 1e-9 < qty:
+            _fail(repo, row,
+                  f'该批次可用量不足（需 {_qty_text(qty)}，'
+                  f'可用 {_qty_text(total if total is not None else 0)}）', stats)
+            return False
+        _deduct_snapshot(snapshot, lot, None, qty)
+        return True
+
+    key = (lot, to_loc.lower())
+    if key in by_loc:
+        avail = by_loc[key]
+        if avail + 1e-9 < qty:
+            _fail(repo, row,
+                  f'库位 {to_loc} 该批次可用量不足（需 {_qty_text(qty)}，'
+                  f'可用 {_qty_text(avail)}）', stats)
+            return False
+        _deduct_snapshot(snapshot, lot, to_loc, qty)
+        return True
+
+    # 该库位没有这个批次：退一步看全库位合计（料可能散放在其它货架）
+    if total is not None and total + 1e-9 >= qty:
+        logger.warning('CSI 同步：库位 %s 无该批次 %s，但该 lot 全库位合计 %s 足够（需 %s），'
+                       '放行 id=%s', to_loc, lot, _qty_text(total), _qty_text(qty),
+                       row.get('id'))
+        _deduct_snapshot(snapshot, lot, None, qty)
+        return True
+    _fail(repo, row,
+          f'库位 {to_loc} 该批次可用量不足（需 {_qty_text(qty)}，'
+          f'可用 {_qty_text(total if total is not None else 0)}）', stats)
+    return False
 
 
 def process_job_issue_group(repo, site, item, rows, stats, sleep_func, caches):
@@ -1120,9 +1211,9 @@ def process_job_issue_group(repo, site, item, rows, stats, sleep_func, caches):
                     lock_name, len(rows))
         return
     try:
-        snapshot = floor_core_snapshot(site, item)
+        snapshot = location_snapshot(site, item)
         for row in rows:
-            if not check_floor_available(repo, row, snapshot, stats):
+            if not check_location_available(repo, row, snapshot, stats):
                 continue
             _process_row(repo, row, stats, sleep_func, **caches)
     finally:

@@ -1331,7 +1331,11 @@ def ext_create_job_issue():
           BOM；不属于 → 400 拒绝（不写 kr_csi_interface / kr_job_issue_batch）；
           查询异常 → warning 后放行（不误挡）。结论缓存 300 秒。
     落库：warehouse 按站点映射（Config.CSI_WAREHOUSE_MAP），
-          to_location 固定 Config.CSI_TO_LOCATION（同步器作为 location 提交）。
+          to_location 取该 lot 在 CSI 的**实际库位**（同一 lot 分散在多个库位时按库位
+          拆成多条，每条不超过该库位可用量）；查不到库位（CSI 查询失败/无库存）或
+          非批号跟踪物料（无 lot）时回落 Config.CSI_TO_LOCATION。
+          ！！！注意：按库位拆分会让 line_count 变大（可能比批次层再拆一层），
+          allocated_qty / shortage_qty 仍按分段数量合计，语义不变。
     """
     err = _check_api_key()
     if err:

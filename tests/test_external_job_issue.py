@@ -182,6 +182,7 @@ def _line_inserts(cur):
 
 # 行参数下标（与 LINE_INSERT_SQL 的列顺序一一对应）
 L_LOT, L_QTY, L_DOC, L_SEQ, L_BATCH, L_ERR = 3, 4, 9, 10, 14, 15
+L_TO_LOC = 8          # to_location：取该 lot 的实际库位（不再写死 Floor-Core）
 
 
 # ====================================================================== #
@@ -201,7 +202,7 @@ class TestCreate:
         assert body['requested_qty'] == 68
         assert body['allocated_qty'] == 68
         assert body['shortage_qty'] == 0
-        assert body['line_count'] == 2
+        assert body['line_count'] == 3            # LOT-A 按库位拆 2 段 + LOT-B 1 段
         assert body['message'] == '已入队'
 
         # 批次头
@@ -211,32 +212,68 @@ class TestCreate:
         assert bp[2] == 'J000029867'              # job
         assert bp[3] == 'B052552'                 # item
         assert float(bp[4]) == 68                 # requested_qty
-        assert float(bp[5]) == 68                 # allocated_qty
+        assert float(bp[5]) == 68                 # allocated_qty（按库位拆分后合计不变）
         assert float(bp[6]) == 0                  # shortage_qty
-        assert bp[7] == 2                         # line_count
+        assert bp[7] == 3                         # line_count（按库位再拆一层）
         assert bp[8] == alloc.STATUS_ALLOCATED
         assert bp[9] == 'wang.wu'                 # createby = submitter
 
-        # 两条接口行：LOT-A 50（40 在 Floor-Core + 10 在 Floor-A2，按 lot 聚合）
-        # + LOT-B 18（CreateDate 升序先扣 LOT-A），documentnumber 相同
+        # 三条接口行：LOT-A 50 → Floor-Core 40 + FLOOR-A2 10（同一 lot 两个库位按库位拆分），
+        # LOT-B 18（CreateDate 升序先扣 LOT-A），documentnumber 相同；to_location 取实际库位
         lines = _line_inserts(cur)
-        assert len(lines) == 2
-        first, second = lines
-        assert first[0] == 'sl-job-issue'
-        assert first[1] == 310
-        assert first[2] == 'B052552'
-        assert first[L_LOT] == 'LOT-A' and first[L_QTY] == 50
-        assert second[L_LOT] == 'LOT-B' and second[L_QTY] == 18
+        assert len(lines) == 3
+        assert [(p[L_LOT], p[L_QTY], p[L_TO_LOC]) for p in lines] == [
+            ('LOT-A', 40, 'Floor-Core'), ('LOT-A', 10, 'FLOOR-A2'), ('LOT-B', 18, 'Floor-Core'),
+        ]
         assert sum(p[L_QTY] for p in lines) == 68
-        assert [p[L_SEQ] for p in lines] == [1, 2]
+        assert [p[L_SEQ] for p in lines] == [1, 2, 3]
         assert all(p[L_BATCH] == 5001 for p in lines)
         assert all(p[L_DOC] == 'JOB00001' for p in lines)
         assert all(p[5] == 'EA' for p in lines)          # um
         assert all(p[7] == 'C1M1' for p in lines)        # warehouse（310 映射）
-        assert all(p[8] == Config.CSI_TO_LOCATION for p in lines)
         assert all(p[13] == 'wang.wu' for p in lines)    # createby
         assert all(p[L_ERR] is None for p in lines)
         assert cur.committed is True
+
+    def test_to_location_uses_actual_csi_location(self, client, fake_db, monkeypatch):
+        """to_location 取 CSI 实际库位（不是写死的 Floor-Core）；缺口行回落默认库位"""
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                            lambda self, item, exclude_floor=False: [
+                                {'lot': 'RM-LOT', 'loc': 'RM-A012-2-003', 'qty_on_hand': 20.0,
+                                 'create_date': '2025-01-01 08:00:00'},
+                                {'lot': 'FL-LOT', 'loc': 'Floor-Core', 'qty_on_hand': 5.0,
+                                 'create_date': '2025-02-01 08:00:00'},
+                            ])
+        cur = fake_db()
+        resp = _post(client, dict(BODY, quantity=10))
+
+        assert resp.status_code == 201, resp.get_json()
+        lines = _line_inserts(cur)
+        # 分配口径仍只统计 floor：10 全需求 → FL-LOT 5（实际库位 Floor-Core）+ 缺口 5
+        assert [(p[L_LOT], p[L_QTY], p[L_TO_LOC]) for p in lines] == [
+            ('FL-LOT', 5, 'Floor-Core'), (None, 5, Config.CSI_TO_LOCATION),
+        ]
+
+    def test_same_lot_multiple_warehouse_locations_split(self, client, fake_db, monkeypatch):
+        """同一批次分散在多个库位 → 按库位拆分，to_location 各写各的实际库位"""
+        monkeypatch.setattr(csi_service.CSIClient, 'get_item_lots_strict',
+                            lambda self, item, exclude_floor=False: [
+                                {'lot': 'L-1', 'loc': ' FLOOR-B1 ', 'qty_on_hand': 4.0,
+                                 'create_date': '2025-01-01 08:00:00'},
+                                {'lot': 'L-1', 'loc': 'Floor-Core', 'qty_on_hand': 6.0,
+                                 'create_date': '2025-01-01 08:00:00'},
+                            ])
+        cur = fake_db()
+        resp = _post(client, dict(BODY, quantity=8))
+
+        assert resp.status_code == 201, resp.get_json()
+        lines = _line_inserts(cur)
+        # 同一 lot 库存 10（Floor-Core 6 + FLOOR-B1 4）→ 申请 8 按库位拆成 6 + 2
+        assert [(p[L_LOT], p[L_QTY], p[L_TO_LOC]) for p in lines] == [
+            ('L-1', 6, 'Floor-Core'), ('L-1', 2, 'FLOOR-B1'),
+        ]
+        assert resp.get_json()['allocated_qty'] == 8
+        assert resp.get_json()['shortage_qty'] == 0
 
     def test_caller_lot_is_ignored(self, client, fake_db):
         """规则 1：调用方传的 lot 一律不采用，全部来自 Floor-Core 批次"""
@@ -245,7 +282,8 @@ class TestCreate:
         assert resp.status_code == 201
         lots = [p[L_LOT] for p in _line_inserts(cur)]
         assert 'SOME-OTHER-LOT' not in lots
-        assert lots == ['LOT-A', 'LOT-B']
+        # LOT-A 50 按库位拆成 Floor-Core 40 + FLOOR-A2 10
+        assert lots == ['LOT-A', 'LOT-A', 'LOT-B']
 
     def test_site_410_uses_m1m1(self, client, fake_db):
         cur = fake_db()
@@ -338,7 +376,7 @@ class TestValidation:
         body.pop('lot')
         resp = _post(client, body)
         assert resp.status_code == 201
-        assert len(_line_inserts(cur)) == 2
+        assert len(_line_inserts(cur)) == 3
 
     def test_lot_absent_message_never_mentions_lot(self, client, fake_db):
         """缺 job 时 message 只报 job，不含 lot"""
@@ -364,10 +402,12 @@ class TestAllocation:
 
         assert resp.status_code == 201
         lines = _line_inserts(cur)
-        assert [(p[L_LOT], p[L_QTY]) for p in lines] == [('LOT-A', 50), ('LOT-B', 10)]
+        assert [(p[L_LOT], p[L_QTY], p[L_TO_LOC]) for p in lines] == [
+            ('LOT-A', 40, 'Floor-Core'), ('LOT-A', 10, 'FLOOR-A2'), ('LOT-B', 10, 'Floor-Core'),
+        ]
         assert resp.get_json()['allocated_qty'] == 60
         assert resp.get_json()['shortage_qty'] == 0
-        assert resp.get_json()['line_count'] == 2
+        assert resp.get_json()['line_count'] == 3
 
     def test_shortage_creates_extra_null_lot_line(self, client, fake_db):
         """申请 130（Floor-Core 仅 50+50=100）→ 2 条批次行 + 1 条 lot=NULL 缺口行"""
@@ -378,20 +418,23 @@ class TestAllocation:
         body = resp.get_json()
         assert body['allocated_qty'] == 100
         assert body['shortage_qty'] == 30
-        assert body['line_count'] == 3
+        assert body['line_count'] == 4
 
         lines = _line_inserts(cur)
-        assert len(lines) == 3
-        assert [(p[L_LOT], p[L_QTY]) for p in lines[:2]] == [('LOT-A', 50), ('LOT-B', 50)]
-        assert lines[2][L_LOT] is None and lines[2][L_QTY] == 30
-        assert lines[2][L_SEQ] == 3
-        assert '缺 30 EA' in lines[2][L_ERR]
-        assert '请仓库转移库存后重发' in lines[2][L_ERR]
+        assert len(lines) == 4
+        assert [(p[L_LOT], p[L_QTY], p[L_TO_LOC]) for p in lines[:3]] == [
+            ('LOT-A', 40, 'Floor-Core'), ('LOT-A', 10, 'FLOOR-A2'), ('LOT-B', 50, 'Floor-Core'),
+        ]
+        assert lines[3][L_LOT] is None and lines[3][L_QTY] == 30
+        assert lines[3][L_SEQ] == 4
+        assert lines[3][L_TO_LOC] == Config.CSI_TO_LOCATION   # 缺口行回落默认库位
+        assert '缺 30 EA' in lines[3][L_ERR]
+        assert '请仓库转移库存后重发' in lines[3][L_ERR]
 
         bp = _batch_insert(cur)
         assert bp[8] == alloc.STATUS_PARTIAL
         assert float(bp[6]) == 30          # shortage_qty
-        assert bp[7] == 3                  # line_count 含缺口行
+        assert bp[7] == 4                  # line_count 含缺口行
 
     def test_nothing_on_floor_all_shortage(self, client, fake_db, monkeypatch):
         """Floor-Core 无批次（非 floor 库位有 999 也不算）→ 单条全缺口行"""
@@ -475,7 +518,7 @@ class TestIdempotency:
         resp = _post(client)
         assert resp.status_code == 201
         assert 'duplicated' not in resp.get_json()
-        assert len(_line_inserts(cur)) == 2
+        assert len(_line_inserts(cur)) == 3
 
 
 # ====================================================================== #
@@ -579,20 +622,22 @@ class TestRealDatabase:
                 "FROM kr_job_issue_batch WHERE documentnumber = %s", (self.DOC,))
             batch = cur.fetchone()
             cur.close()
-            assert len(rows) == 2
+            assert len(rows) == 3
             assert all(r['api_name'] == 'sl-job-issue' for r in rows)
             assert all(int(r['siteRef']) == 310 for r in rows)
             assert all(r['warehouse'] == 'C1M1' for r in rows)
-            assert all(r['to_location'] == Config.CSI_TO_LOCATION for r in rows)
+            # to_location 取该 lot 的实际库位（LOT-A 在 Floor-Core / FLOOR-A2，LOT-B 在 Floor-Core）
+            assert [(r['lot'], r['to_location']) for r in rows] == [
+                ('LOT-A', 'Floor-Core'), ('LOT-A', 'FLOOR-A2'), ('LOT-B', 'Floor-Core'),
+            ]
             assert all(r['um'] == 'EA' for r in rows)
             assert all(r['createby'] == 'wang.wu' for r in rows)
-            assert [r['line_seq'] for r in rows] == [1, 2]
-            assert rows[0]['batch_id'] == rows[1]['batch_id']
-            assert rows[0]['lot'] == 'LOT-A' and rows[1]['lot'] == 'LOT-B'
+            assert [r['line_seq'] for r in rows] == [1, 2, 3]
+            assert rows[0]['batch_id'] == rows[1]['batch_id'] == rows[2]['batch_id']
             assert float(batch['requested_qty']) == 68
             assert float(batch['allocated_qty']) == 68
             assert float(batch['shortage_qty']) == 0
-            assert int(batch['line_count']) == 2
+            assert int(batch['line_count']) == 3
             assert batch['status'] == alloc.STATUS_ALLOCATED
         finally:
             try:
@@ -623,10 +668,10 @@ class TestRealDatabase:
                 "WHERE documentnumber = %s ORDER BY line_seq", (doc,))
             rows = cur.fetchall()
             cur.close()
-            assert len(rows) == 3
-            assert rows[2]['lot'] is None
-            assert float(rows[2]['quantity']) == 30
-            assert '缺 30 EA' in (rows[2]['errormessage'] or '')
+            assert len(rows) == 4
+            assert rows[3]['lot'] is None
+            assert float(rows[3]['quantity']) == 30
+            assert '缺 30 EA' in (rows[3]['errormessage'] or '')
         finally:
             try:
                 cur = conn.cursor()
@@ -670,7 +715,7 @@ class TestBomCheck:
         cur = fake_db()
         resp = _post(client)
         assert resp.status_code == 201, resp.get_json()
-        assert len(_line_inserts(cur)) == 2
+        assert len(_line_inserts(cur)) == 3
 
     def test_query_error_passes_through_with_warning(self, client, fake_db, monkeypatch, caplog):
         """BOM 查询异常 → 放行（201），并有 warning 留痕"""
@@ -683,7 +728,7 @@ class TestBomCheck:
             resp = _post(client)
 
         assert resp.status_code == 201, resp.get_json()
-        assert len(_line_inserts(cur)) == 2
+        assert len(_line_inserts(cur)) == 3
         assert any('BOM 校验异常' in r.message for r in caplog.records)
 
     def test_unknown_result_passes_through(self, client, fake_db, monkeypatch):

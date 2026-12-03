@@ -6,14 +6,16 @@
   - 只取该物料在 **Floor-Core 库位**（库位名含 `floor`）的批次库存；
   - 批次按 **CreateDate 升序**（不是 lot 字符串序）依次扣减，能分多少分多少；
   - 每个批次一段，`documentnumber` 直接用工单号（同单号多行，靠 `line_seq` 区分）；
+  - 每段的 `to_location` 取该 lot 在 CSI 的**实际库位**；同一 lot 分散在多个库位时
+    再按库位拆一层（每条不超过该库位可用量），查不到库位才回落 Config.CSI_TO_LOCATION；
   - 全部批次用尽仍不足时，缺口单独生成一条 `lot=NULL` 的行（注定 CSI 失败），
     待仓库把库存转到 Floor-Core 后由人工「重发」重新分配。
 
 批次头信息落 `kr_job_issue_batch`，行通过 `kr_csi_interface.batch_id` 关联。
 
 这里只做「算 + 写」，不做 HTTP：入队由 routes/external.py 调用，
-重发由 routes/csi_interface.py 调用，同步器提交前用 aggregate_floor_batches
-做一次库存快照校验，三处共用同一套口径。
+重发由 routes/csi_interface.py 调用，同步器提交前用 location_snapshot
+按行上的 to_location（实际库位）做一次库存校验，三处共用同一套口径。
 """
 import json
 import logging
@@ -124,6 +126,82 @@ def fetch_floor_batches(client, item):
     return aggregate_floor_batches(rows)
 
 
+def fetch_lot_rows(client, item):
+    """实时查该物料**全部库位**的批次行（未过滤）；查询失败返回 None"""
+    if client is None:
+        return None
+    rows = client.get_item_lots_strict(item)
+    if not isinstance(rows, list):
+        return None
+    return rows
+
+
+def lot_location_map(rows):
+    """{lot: [{'loc': 库位原名, 'qty': 该库位可用量}, ...]}
+
+    顺序：floor 库位优先（分配口径只统计 floor），同层按数量降序、库位名升序，
+    保证同一个 lot 分散在多个库位时切分结果稳定。
+    """
+    agg = {}
+    for r in rows or []:
+        lot = str(r.get('lot') or '').strip()
+        loc = str(r.get('loc') or '').strip()
+        if not lot or not loc:
+            continue
+        try:
+            qty = float(r.get('qty_on_hand') or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        cells = agg.setdefault(lot, {})
+        key = loc.lower()
+        cell = cells.get(key)
+        if cell is None:
+            cells[key] = {'loc': loc, 'qty': qty}
+        else:
+            cell['qty'] += qty
+    out = {}
+    for lot, cells in agg.items():
+        out[lot] = sorted(
+            cells.values(),
+            key=lambda c: (0 if is_floor_loc(c['loc']) else 1, -c['qty'], c['loc'].lower()),
+        )
+    return out
+
+
+def split_segments_by_location(segments, rows):
+    """把 [{lot, quantity}] 按该 lot 的**实际库位**拆成 [{lot, quantity, location}]。
+
+    - 每个库位一段，数量不超过该库位可用量；只有一个库位就 1 段；
+    - location 取 CSI 里的库位原名（不再写死 Floor-Core）；
+    - 查不到库位（查询失败 / 无该 lot 库存）→ location=None，由写库时回落
+      Config.CSI_TO_LOCATION；lot 为空的缺口行同样保持 None 回落。
+    """
+    loc_map = lot_location_map(rows)
+    out = []
+    for seg in segments:
+        lot = seg.get('lot')
+        qty = float(seg.get('quantity') or 0)
+        cells = loc_map.get(str(lot or '').strip()) if lot else None
+        if not cells:
+            out.append({'lot': lot, 'quantity': seg['quantity'], 'location': None})
+            continue
+        remain = qty
+        for cell in cells:
+            if remain <= EPS:
+                break
+            take = min(float(cell['qty']), remain)
+            if take <= EPS:
+                continue
+            out.append({'lot': lot, 'quantity': round(take, 4), 'location': cell['loc']})
+            remain = round(remain - take, 4)
+        if remain > EPS:
+            # 各库位可用量之和仍不够（理论上不该发生）：剩余段回落默认库位
+            out.append({'lot': lot, 'quantity': round(remain, 4), 'location': None})
+    return out
+
+
 def allocate(batches, need):
     """按批次顺序尽量满足需求。
 
@@ -200,24 +278,27 @@ def _fmt_qty(qty):
 
 def write_lines(cur, *, site, job, item, segments, shortage, unit, submitter,
                 documentnumber, warehouse, batch_id, now=None):
-    """按 segments（+ 可选的缺口行）写 kr_csi_interface，返回行 id 列表"""
+    """按 segments（+ 可选的缺口行）写 kr_csi_interface，返回行 id 列表
+
+    to_location 取该段所在的实际库位（seg['location']），查不到库位 / 缺口行
+    回落 Config.CSI_TO_LOCATION（保持原有容错）。
+    """
     now = now or datetime.now()
     ids = []
     seq = 0
-    to_location = _to_location()
     for seg in segments:
         seq += 1
         cur.execute(LINE_INSERT_SQL, (
             API_JOB_ISSUE, int(site), item, seg['lot'], seg['quantity'], unit, job, warehouse,
-            to_location, documentnumber, seq, _line_traceid(job, item, seq),
-            now, submitter, batch_id, None,
+            (seg.get('location') or _to_location()), documentnumber, seq,
+            _line_traceid(job, item, seq), now, submitter, batch_id, None,
         ))
         ids.append(cur.lastrowid)
     if shortage and shortage > EPS:
         seq += 1
         cur.execute(LINE_INSERT_SQL, (
             API_JOB_ISSUE, int(site), item, None, _fmt_qty(shortage), unit, job, warehouse,
-            to_location, documentnumber, seq, _line_traceid(job, item, seq),
+            _to_location(), documentnumber, seq, _line_traceid(job, item, seq),
             now, submitter, batch_id,
             SHORTAGE_MSG.format(qty=_fmt_qty(shortage), unit=unit or ''),
         ))
@@ -282,11 +363,14 @@ def enqueue_request(cur, *, site, job, item, requested_qty, unit, submitter,
         segments, shortage = [{'lot': (fallback_lot or None),
                                'quantity': _fmt_qty(requested_qty)}], 0.0
     else:
-        batches = fetch_floor_batches(client, item)
-        if batches is None:
-            logger.warning('job-issue 分配失败：item=%s Floor-Core 批次查询异常', item)
+        lot_rows = fetch_lot_rows(client, item)
+        if lot_rows is None:
+            logger.warning('job-issue 分配失败：item=%s 批次库存查询异常', item)
             return None
+        batches = aggregate_floor_batches(lot_rows)
         segments, shortage = allocate(batches, requested_qty)
+        # 按 lot 的**实际库位**再拆一层：一个库位一条，to_location 不再写死 Floor-Core
+        segments = split_segments_by_location(segments, lot_rows)
         logger.info('job-issue 批次分配 item=%s 申请=%s Floor-Core 批次=%s 分段=%s 缺口=%s',
                     item, _fmt_qty(requested_qty),
                     [(b['lot'], b['qty']) for b in batches], segments, shortage)
@@ -364,12 +448,13 @@ def reallocate_batch(cur, batch, *, unit=None, client=None, now=None):
     if requested <= EPS:
         return result
 
-    batches = fetch_floor_batches(client, item)
-    if batches is None:
+    lot_rows = fetch_lot_rows(client, item)
+    if lot_rows is None:
         result['error'] = 'CSI 批次库存查询失败，请稍后重试'
         return result
 
-    segments, shortage = allocate(batches, requested)
+    segments, shortage = allocate(aggregate_floor_batches(lot_rows), requested)
+    segments = split_segments_by_location(segments, lot_rows)
     allocated = round(sum(float(s['quantity']) for s in segments), 4)
     status = STATUS_PARTIAL if shortage > EPS else STATUS_ALLOCATED
     line_ids = write_lines(

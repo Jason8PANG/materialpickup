@@ -174,7 +174,7 @@ class TestStockCheck:
         assert post.call_count == 1                       # 只提交了 B
         bad = repo.rows[1]
         assert bad['status'] == 'FAILED_MANUAL' and bad['is_sync'] == 2
-        assert 'Floor-Core 该批次可用量不足（需 5，可用 3）' == bad['errormessage']
+        assert '库位 Floor-Core 该批次可用量不足（需 5，可用 3）' == bad['errormessage']
         assert repo.rows[2]['status'] == 'SUCCESS'
         assert stats['success'] == 1 and stats['manual'] == 1
 
@@ -218,6 +218,157 @@ class TestStockCheck:
 
         assert post.call_count == 1
         assert repo.rows[1]['status'] == 'SUCCESS'
+
+
+# ====================================================================== #
+#  2b. 按行上的实际库位（to_location）校验，而不是只看 Floor-Core
+# ====================================================================== #
+SITE_410 = 410
+ITEM_537 = 'D000537'
+LOT_537 = '202611120000002'
+LOC_537 = 'RM-A012-2-003'
+
+# 现场事实：该批次只在 RM-A012-2-003 有 20 EA，Floor-Core 一个都没有
+LOT_ROWS_537 = [{'lot': LOT_537, 'loc': LOC_537, 'qty_on_hand': 20.0,
+                 'create_date': '2026-11-12 00:00:00'}]
+
+
+def _row_537(row_id=1, qty=20, **over):
+    return _row(row_id, LOT_537, qty, siteRef=SITE_410, item=ITEM_537,
+                to_location=LOC_537, **over)
+
+
+def _snapshot(rows):
+    """用替身 CSIClient 构造 location_snapshot"""
+    with patch.object(w, 'CSIClient') as cli:
+        cli.return_value.get_item_lots_strict.return_value = rows
+        return w.location_snapshot(SITE_410, ITEM_537)
+
+
+class TestLocationCheck:
+    """申请单 4151 场景：料在 RM-A012-2-003（非 floor 库位），旧逻辑判「可用 0」"""
+
+    def test_snapshot_keeps_by_lot_and_by_loc(self, monkeypatch):
+        snap = _snapshot(LOT_ROWS_537 + [
+            {'lot': LOT_537, 'loc': 'FLOOR-CORE', 'qty_on_hand': 5.0, 'create_date': ''},
+        ])
+        assert snap['by_lot'] == {LOT_537: 25.0}
+        # 库位 key 统一小写，避免 'Floor-Core' / 'floor-core' 差异漏判
+        assert snap['by_loc'] == {(LOT_537, 'rm-a012-2-003'): 20.0,
+                                  (LOT_537, 'floor-core'): 5.0}
+        assert len(snap['raw']) == 2
+
+    def test_snapshot_none_on_query_failure(self):
+        with patch.object(w, 'CSIClient') as cli:
+            cli.return_value.get_item_lots_strict.side_effect = RuntimeError('IDO down')
+            assert w.location_snapshot(SITE_410, ITEM_537) is None
+
+    def test_request_4151_non_floor_location_passes(self, monkeypatch):
+        """改前：Floor-Core 可用 0 → 判失败；改后：按 to_location 核对 → 放行提交"""
+        repo = FakeRepo([_row_537()])
+        client = _client_stub(list(LOT_ROWS_537))
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            stats = _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+        assert stats['success'] == 1 and stats.get('manual', 0) == 0
+
+    def test_insufficient_at_actual_location_fails_without_floor_core_text(self, monkeypatch, caplog):
+        repo = FakeRepo([_row_537(1, 999999)])
+        client = _client_stub(list(LOT_ROWS_537))
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 0
+        bad = repo.rows[1]
+        assert bad['status'] == 'FAILED_MANUAL'
+        assert bad['errormessage'] == (
+            f'库位 {LOC_537} 该批次可用量不足（需 999999，可用 20）')
+        assert 'Floor-Core' not in bad['errormessage']
+
+    def test_floor_location_still_passes(self, monkeypatch):
+        rows = [{'lot': 'A', 'loc': 'Floor-Core', 'qty_on_hand': 10.0, 'create_date': ''}]
+        repo = FakeRepo([_row(1, 'A', 10)])
+        client = _client_stub(rows)
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+
+    def test_location_case_insensitive(self, monkeypatch):
+        rows = [{'lot': 'A', 'loc': 'Floor-Core', 'qty_on_hand': 10.0, 'create_date': ''}]
+        repo = FakeRepo([_row(1, 'A', 10, to_location='floor-core')])
+        client = _client_stub(rows)
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+
+    def test_location_miss_falls_back_to_lot_total(self, monkeypatch, caplog):
+        """to_location 写错（该库位没这个批次）→ 全库位合计够就放行，并留 warning"""
+        repo = FakeRepo([_row(1, 'A', 8, to_location='RM-ZZZ-9-999')])
+        client = _client_stub(
+            [{'lot': 'A', 'loc': 'Floor-Core', 'qty_on_hand': 10.0, 'create_date': ''}])
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with caplog.at_level('WARNING'), \
+                patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+        assert any('无该批次' in r.message and '全库位合计' in r.message for r in caplog.records)
+
+    def test_location_miss_and_total_insufficient_fails(self, monkeypatch):
+        repo = FakeRepo([_row(1, 'A', 99, to_location='RM-ZZZ-9-999')])
+        client = _client_stub(
+            [{'lot': 'A', 'loc': 'Floor-Core', 'qty_on_hand': 10.0, 'create_date': ''}])
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 0
+        assert repo.rows[1]['errormessage'] == '库位 RM-ZZZ-9-999 该批次可用量不足（需 99，可用 10）'
+
+    def test_lot_query_exception_passes(self, monkeypatch):
+        """查询异常（strict 抛错）→ 快照 None → 放行"""
+        repo = FakeRepo([_row(1, 'A', 5)])
+        client = _client_stub(None)
+        client.get_item_lots_strict.side_effect = RuntimeError('boom')
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+
+    def test_deduction_visible_to_next_row_same_location(self, monkeypatch):
+        """同 item 两行（同库位）：第一行吃掉 15，第二行只剩 5 → 需 8 判失败"""
+        rows = [_row_537(1, 15), _row_537(2, 8, line_seq=2)]
+        repo = FakeRepo(rows)
+        client = _client_stub(list(LOT_ROWS_537))
+        monkeypatch.setattr(w, 'CSIClient', MagicMock(return_value=client))
+
+        with patch('app.csi_sync_worker._http_post', return_value=_resp(200, _ok())) as post:
+            _run(repo)
+
+        assert post.call_count == 1
+        assert repo.rows[1]['status'] == 'SUCCESS'
+        assert repo.rows[2]['status'] == 'FAILED_MANUAL'
+        assert '可用 5' in repo.rows[2]['errormessage']
 
 
 # ====================================================================== #
