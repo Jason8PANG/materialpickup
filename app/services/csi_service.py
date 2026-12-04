@@ -121,6 +121,19 @@ def _lots_payload(lots: dict) -> list:
     ]
 
 
+# ---------------------------------------------------------------------- #
+#  非 Lot 跟踪物料的库存属性集（IDO SLItemLocs ↔ ue_GDL_SLItemLocs）
+#  CSI 有**两套**库存 IDO，必须按 LotTracked 分流：
+#    · Lot 跟踪   → ue_NAI_SLLotLocs（批次级，有 Lot / ItemUM）
+#    · 非 Lot 跟踪 → SLItemLocs（物料/库位级，**没有 Lot 属性**）
+#  实测（310/410 两站点）SLItemLocs 的属性差异：
+#    - 没有 ItemUM（`Property ItemUM not found`），单位只有 DerUM / ItmUM
+#    - **有 MrbFlag**（实测取到 '0'/'1'，语义同 SLLotLocs：1 = Non-Nettable）
+#    - 没有 Lot / WBLotCreateDate（批次概念不存在）
+# ---------------------------------------------------------------------- #
+_ITEM_LOC_PROPS = ['Item', 'Loc', 'QtyOnHand', 'DerUM', 'ItmUM', 'Whse', 'MrbFlag']
+
+
 class CSIClient:
     """
     轻量版 Infor CSI / IDO Request Service 客户端（OAuth2 认证）。
@@ -799,27 +812,162 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_floor_core_qty error item={item} lot={lot}: {e}")
             return None
 
+    # ------------------------------------------------------------------ #
+    #  非 Lot 跟踪物料的库存（IDO SLItemLocs，物料/库位级，无 Lot 字段）
+    # ------------------------------------------------------------------ #
+    def _item_loc_rows(self, item: str) -> list[dict]:
+        """查非 Lot 跟踪物料的物料/库位余额，归一化成 [{loc, qty, um, whse, mrb}]。
+
+        数据源 IDO `SLItemLocs`（底层 ue_GDL_SLItemLocs）。该表按 Item+Loc 一行，
+        **没有 Lot 字段**，因此非 lot 跟踪物料只能从这里取库存；之前所有查询
+        都只打 ue_NAI_SLLotLocs，导致 H030166 这类 EA 物料恒为 0。
+
+        过滤只按 `Item` + `QtyOnHand > 0`（MrbFlag 在本地判定，便于统计被排除量）。
+        异常向上抛（由调用方决定返回 None / 0.0 / 502）。
+        """
+        filter_str = f"Item = N'{item}' And QtyOnHand > 0"
+        records = self._get_ido("SLItemLocs", properties=list(_ITEM_LOC_PROPS),
+                                filter_str=filter_str) or []
+        rows: list[dict] = []
+        for r in records:
+            loc = str(r.get("Loc") or "").strip()
+            if not loc:
+                continue
+            try:
+                qty = float(r.get("QtyOnHand") or 0)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                continue
+            um = str(r.get("DerUM") or r.get("ItmUM") or "").strip() or None
+            rows.append({
+                'loc': loc,
+                'qty': qty,
+                'um': um,
+                'whse': str(r.get("Whse") or "").strip() or None,
+                # SLItemLocs 实测有 MrbFlag（'0'/'1'），语义同 SLLotLocs；
+                # 取不到（属性缺失）时按「可净值」处理，与 lot 表过滤口径保持一致
+                'mrb': _to_bool(r.get("MrbFlag")),
+            })
+        return rows
+
+    def _sum_floor_from_item_locs(self, item: str) -> float:
+        """非 Lot 跟踪物料在所有 floor* 库位的可用总量（排除 MrbFlag=1）。
+
+        与 lot 路径（get_item_lots(exclude_floor=False) + MrbFlag<>1）口径一致：
+        FLOOR-X000 这类 floor* 但 Non-Nettable 的库位不能算「可用」。
+        """
+        total = 0.0
+        for row in self._item_loc_rows(item):
+            if 'floor' not in row['loc'].lower():
+                continue
+            if row['mrb']:
+                continue
+            total += row['qty']
+        return total
+
+    def _item_locations_from_item_locs(self, item: str,
+                                       exclude_non_netable: bool = True) -> dict:
+        """非 Lot 跟踪物料的按库位库存（结构同 get_item_locations）。
+
+        `lots` 恒为空数组——该表没有批次概念；同一 loc 若返回多行则累加。
+        查询异常向上抛（与 get_item_locations 契约一致）。
+        """
+        unit = None
+        buckets: dict[str, dict] = {}
+        for row in self._item_loc_rows(item):
+            unit = unit or row['um']
+            bucket = buckets.setdefault(row['loc'], {'net': 0.0, 'non': 0.0})
+            kind = 'non' if row['mrb'] else 'net'
+            bucket[kind] = round(bucket[kind] + row['qty'], 4)
+
+        locations: list[dict] = []
+        excluded: list[dict] = []
+        for loc, bucket in buckets.items():
+            net_qty, non_qty = bucket['net'], bucket['non']
+            if net_qty > 0:
+                locations.append({
+                    'loc': loc,
+                    'qty': net_qty,
+                    'non_netable': False,
+                    'lots': [],
+                })
+            if non_qty <= 0:
+                continue
+            if exclude_non_netable:
+                excluded.append({'loc': loc, 'qty': non_qty, 'lots': []})
+            else:
+                locations.append({
+                    'loc': loc,
+                    'qty': round(net_qty + non_qty, 4),
+                    'non_netable': net_qty <= 0,
+                    'lots': [],
+                })
+
+        locations.sort(key=lambda x: (-x['qty'], x['loc']))
+        excluded.sort(key=lambda x: (-x['qty'], x['loc']))
+
+        if unit is None:
+            unit = self.get_item_unit(item)
+
+        return {
+            'item': item,
+            'unit': unit,
+            'total_qty': round(sum(x['qty'] for x in locations), 4),
+            'locations': locations,
+            'excluded': excluded,
+        }
+
     def get_floor_core_total_qty(self, item: str) -> float | None:
         """该物料在所有 Floor-* 库位的可用总量（已排除 MRB 与 QtyOnHand<=0）。
 
-        供 job-issue 入队前校验：外部提交量 >= 该值即拒绝，避免把车间线边库吃空。
-        查询失败 / 无数据 → 返回 None（调用方按「无法确认」放行，不误挡）。
+        供 job-issue 入队前校验：外部提交量 > 该值即拒绝，避免把车间线边库吃空。
+
+        **按 LotTracked 分流**（两种库存 IDO）：
+          · is_lot_tracked = True  → ue_NAI_SLLotLocs（批次级，原逻辑）
+          · is_lot_tracked = False → SLItemLocs（物料/库位级，无 Lot 字段）
+          · is_lot_tracked = None（查询失败）→ 双探：先 SLLotLocs，无行再试 SLItemLocs
+
+        返回 0.0 = 确认无库存（调用方据此拒绝超量）；
+        返回 None = 查询异常（调用方按「无法确认」放行，不误挡）。
         """
         try:
             item = (item or '').strip()
             if not item:
                 return None
-            rows = self.get_item_lots(item, exclude_floor=False)
-            if not isinstance(rows, list):
-                return None
+
+            try:
+                tracked = self.is_lot_tracked(item)
+            except Exception as e:
+                # is_lot_tracked 内部已吞异常，这里兜底防实现变化；
+                # 抛异常同样按「未知」处理，绝不直接判 0
+                logger.warning('[CSI] get_floor_core_total_qty: is_lot_tracked 异常 '
+                               'item=%s，按未知处理: %s', item, e)
+                tracked = None
+
+            if tracked is False:
+                return round(self._sum_floor_from_item_locs(item), 4)
+
             total = 0.0
-            for r in rows:
+            lot_rows = self.get_item_lots(item, exclude_floor=False)
+            for r in (lot_rows or []):
                 if 'floor' not in str(r.get('loc') or '').lower():
                     continue
                 try:
                     total += float(r.get('qty_on_hand') or 0)
                 except (TypeError, ValueError):
                     continue
+
+            if total <= 0 and tracked is None:
+                # LotTracked 未知（CSI 抖动/查不到物料主档）：不能直接判 0，
+                # 用「SLLotLocs 无行 → 再探 SLItemLocs」的双探兜底，避免误判无库存。
+                try:
+                    total = self._sum_floor_from_item_locs(item)
+                except Exception as e:
+                    logger.warning('[CSI] get_floor_core_total_qty 双探 SLItemLocs 失败 '
+                                   'item=%s: %s', item, e)
+                    return None
+
             return round(total, 4)
         except Exception as e:
             logger.warning('[CSI] get_floor_core_total_qty 查询失败 item=%s: %s', item, e)
@@ -965,11 +1113,16 @@ class CSIClient:
     def get_item_locations(self, item: str, exclude_non_netable: bool = True) -> dict:
         """按库位聚合的实时库存（含每个库位的批次明细）。
 
-        数据源 IDO `ue_NAI_SLLotLocs`（批次级余额表，SLItemLocs 没有 Lot 属性）。
+        数据源**按 LotTracked 分流**：
+          · Lot 跟踪   → IDO `ue_NAI_SLLotLocs`（批次级余额表，有 Lot）
+          · 非 Lot 跟踪 → IDO `SLItemLocs`（物料/库位级，无 Lot 字段；`lots` 恒为 []）
+          · LotTracked 未知 → 先 SLLotLocs，无行再探 SLItemLocs
+        之前只查 ue_NAI_SLLotLocs，导致 H030166 这类非 lot 物料恒返回 0、locations 为空。
+
         properties 含 MrbFlag：CSI 侧 Non-Nettable 就是用 MrbFlag 表达的
-        （业务确认，见 `is_usable_source_loc` 注释）。filter 只做
-        `Item = N'..' And QtyOnHand > 0`，**不在服务端过滤 MrbFlag**，以便把被排除的
-        量也统计出来给调用方对账。
+        （业务确认，见 `is_usable_source_loc` 注释；SLItemLocs 实测同样有该字段）。
+        filter 只做 `Item = N'..' And QtyOnHand > 0`，**不在服务端过滤 MrbFlag**，
+        以便把被排除的量也统计出来给调用方对账。
 
         与 `is_usable_source_loc` 的关键区别：**floor* 车间库位照样返回**
         （用户要看车间在制库存），只有 MrbFlag=1 的库位被排除。
@@ -994,9 +1147,30 @@ class CSIClient:
         if not item:
             raise ValueError('物料号必填')
 
+        # 按 LotTracked 分流：非 lot 跟踪物料在 ue_NAI_SLLotLocs 里**永远查不到行**
+        # （该表只登记批次），必须改查 SLItemLocs，否则恒返回 0。
+        try:
+            tracked = self.is_lot_tracked(item)
+        except Exception as e:
+            # 判定失败按「未知」处理 → 走下面的双探（先批次表、无行再探物料表）
+            logger.warning('[CSI] get_item_locations: is_lot_tracked 异常 item=%s，'
+                           '按未知处理: %s', item, e)
+            tracked = None
+        if tracked is False:
+            return self._item_locations_from_item_locs(
+                item, exclude_non_netable=exclude_non_netable)
+
         filter_str = f"Item = N'{item}' And QtyOnHand > 0"
         props = ["Item", "Lot", "Loc", "QtyOnHand", "ItemUM", "Whse", "MrbFlag"]
         records = self._get_ido("ue_NAI_SLLotLocs", properties=props, filter_str=filter_str)
+
+        if not records and tracked is None:
+            # LotTracked 未知 + 批次表无行 → 双探 SLItemLocs（可能是非 lot 物料），
+            # 查得到就按非 lot 结构返回；两表都空则继续走下面的空结构（total=0）。
+            non_lot = self._item_locations_from_item_locs(
+                item, exclude_non_netable=exclude_non_netable)
+            if non_lot['locations'] or non_lot['excluded']:
+                return non_lot
 
         unit = None
         # loc -> {'net': {lot: qty}, 'non': {lot: qty}}

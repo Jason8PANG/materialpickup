@@ -73,9 +73,11 @@ def test_get_item_locations_groups_and_excludes(fake_ido):
     assert data['total_qty'] == round(sum(x['qty'] for x in data['locations']), 4)
 
     # filter 不带 MrbFlag 条件（本地过滤，才能统计被排除量）
-    flt = fake_ido[0]['filter']
+    # 注：is_lot_tracked 会先查 SLItems（fake_ido[0]），故按 IDO 名定位批次表那次调用
+    lot_call = next(c for c in fake_ido if c['ido'] == 'ue_NAI_SLLotLocs')
+    flt = lot_call['filter']
     assert 'MrbFlag' not in flt and 'QtyOnHand > 0' in flt
-    assert 'MrbFlag' in fake_ido[0]['properties']
+    assert 'MrbFlag' in lot_call['properties']
 
 
 def test_get_item_locations_include_non_netable(fake_ido):
