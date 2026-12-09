@@ -20,6 +20,7 @@ from app.config import Config
 from app.models import get_db_connection, get_site_filter
 from app.services.csi_interface import enqueue_return_qty_move
 from app.services.unit_convert import convert_from_mm
+from app.utils.normalize import norm_part
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +231,7 @@ def create_return():
         cur.executemany(
             "INSERT INTO kr_return_item (request_id, coil_id, part_number, unit, remain_length) "
             "VALUES (%s, %s, %s, %s, %s)",
-            [(return_id, it['coil_id'], it['part_number'], it['unit'], it['remain_length']) for it in items]
+            [(return_id, it['coil_id'], norm_part(it['part_number']), it['unit'], it['remain_length']) for it in items]
         )
         # 操作日志
         cur.execute(

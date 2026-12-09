@@ -12,6 +12,8 @@ external（app/routes/external.py 的 /api/external/minpack-request）共用，
 """
 from datetime import datetime
 
+from app.utils.normalize import norm_part
+
 
 def create_minpack_request_core(cursor, siteref, requester, items, remark='',
                                 is_urgent=0, now=None):
@@ -43,13 +45,13 @@ def create_minpack_request_core(cursor, siteref, requester, items, remark='',
     )
     request_id = cursor.lastrowid
 
-    # 同一申请单内物料唯一：按 part_number 合并数量（大小写不敏感、去首尾空格）
+    # 同一申请单内物料唯一：按 part_number 合并数量（规范化=去空格+大写；落库统一大写）
     merged, order = {}, []
     for item in items:
-        pn = str(item.get('part_number') or '').strip()
+        pn = norm_part(item.get('part_number')) or ''
         if not pn:
             continue
-        key = pn.upper()
+        key = pn
         qty = float(item.get('quantity') or 0)
         if key in merged:
             merged[key]['quantity'] = round(merged[key]['quantity'] + qty, 4)
@@ -93,7 +95,7 @@ def create_minpack_request_core(cursor, siteref, requester, items, remark='',
         from app.routes.coil import _get_unit_cached
         from concurrent.futures import ThreadPoolExecutor
         unique_parts = list(dict.fromkeys(
-            str(item.get('part_number') or '').strip() for item in items if item.get('part_number')
+            norm_part(item.get('part_number')) for item in items if item.get('part_number')
         ))
         unit_map = {}
         with ThreadPoolExecutor(max_workers=8) as pool:

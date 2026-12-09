@@ -208,10 +208,11 @@ def test_duplicate_parts_queried_once_and_merged(client, fake_db, monkeypatch):
     ]})
 
     assert resp.status_code == 200  # 接口原有状态码为 200（非 201）
-    assert calls == ['a080507']                 # 只查一次 CSI
+    # 物料号入库前统一规范化（去空格+大写），CSI 也按大写查 → 两者去重后只查一次
+    assert calls == ['A080507']                 # 只查一次 CSI
     rows = _item_rows(fake_db)
     assert len(rows) == 1                       # core 合并为一条
-    assert rows[0][1] == 'a080507'              # 保留首次出现的写法
+    assert rows[0][1] == 'A080507'              # 入库统一大写
     assert rows[0][2] == 3.0                    # 数量合并
 
 

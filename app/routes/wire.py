@@ -28,6 +28,7 @@ from app.services.csi_service import CSIClient
 from app.services.operation_log import log_from_request
 from app.services.unit_convert import convert_from_mm, convert_to_mm
 from app.utils import WhereBuilder, is_en
+from app.utils.normalize import norm_part
 
 wire_bp = Blueprint('wire', __name__)
 logger = logging.getLogger(__name__)
@@ -785,7 +786,7 @@ def api_coil_split_create():
                 "(siteref, coil_id, part_number, lot_no, unit, split_qty, split_mm, reason_code, "
                 " reason_text, to_location, from_location, operator, remark, created_at) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (str(coil.get('siteref') or ''), coil_id, coil.get('part_number') or '',
+                (str(coil.get('siteref') or ''), coil_id, norm_part(coil.get('part_number')) or '',
                  coil.get('lot_no'), coil.get('unit') or '', split_qty, split_mm, reason_code,
                  reason_text, to_location, from_location, operator, remark, now)
             )
@@ -798,7 +799,7 @@ def api_coil_split_create():
                 " converted_length, converted_unit, operator, remark, created_at, "
                 " stage, is_manual, siteref) "
                 "VALUES (%s, %s, %s, 'split_out', %s, %s, %s, %s, %s, %s, %s, 'complete', 1, %s)",
-                (coil_id, f'SPLIT-{split_id}', coil.get('part_number') or '',
+                (coil_id, f'SPLIT-{split_id}', norm_part(coil.get('part_number')) or '',
                  split_mm, coil.get('unit'), split_qty, coil.get('unit'),
                  operator, remark, now, coil.get('siteref'))
             )
@@ -1421,7 +1422,7 @@ def _execute_count_adjust(cur, count, items, operator, siteref, now):
                    (coil_id, job_order, part_number, consume_type, out_length, unit,
                     converted_length, converted_unit, operator, remark, created_at, is_manual, siteref)
                    VALUES (%s, %s, %s, 'count_adjust', %s, %s, %s, %s, %s, %s, %s, 1, %s)""",
-                (it['coil_id'], count_no, it.get('part_number'),
+                (it['coil_id'], count_no, norm_part(it.get('part_number')),
                  adjust_mm, it.get('unit'),
                  adjust_converted, it.get('unit'),
                  operator, f'盘点差异调整（{count_no}）', now,
@@ -1723,7 +1724,7 @@ def api_create_count():
                 "INSERT INTO kr_inventory_count_item "
                 "(count_id, coil_id, part_number, lot_no, unit, original_qty, used_mm, remain_mm) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                (count_id, cid, coil.get('part_number'), coil.get('lot_no'),
+                (count_id, cid, norm_part(coil.get('part_number')), coil.get('lot_no'),
                  m['unit'], m['original_qty'], m['used_mm'], m['remain_mm'])
             )
             inserted += 1

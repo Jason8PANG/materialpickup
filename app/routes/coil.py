@@ -34,6 +34,7 @@ from app.services import label_print_service
 from app.services.coil_length import get_base_length
 from app.services.coil_status import refresh_coil_status
 from app.services.unit_convert import convert_from_mm
+from app.utils.normalize import norm_part
 
 coil_bp = Blueprint('coil', __name__)
 
@@ -436,7 +437,7 @@ def create_coils(request_id):
             (request_id,)
         )
         req_part_rows = cursor.fetchall()
-        req_parts = set(r['part_number'] for r in req_part_rows)
+        req_parts = {(norm_part(r['part_number']) or '') for r in req_part_rows}
         if not req_parts:
             cursor.close()
             return jsonify({'success': False, 'message': '申请单没有物料明细，无法录入卷标'}), 400
@@ -445,7 +446,7 @@ def create_coils(request_id):
         parsed = []
         submitted_parts = set()
         for i, it in enumerate(items):
-            part_number = str(it.get('part_number') or '').strip()
+            part_number = norm_part(it.get('part_number')) or ''
             coil_id = str(it.get('coil_id') or '').strip()
             item_id_raw = it.get('item_id')
             item_id = None
@@ -480,7 +481,7 @@ def create_coils(request_id):
                 if not item_row:
                     cursor.close()
                     return jsonify({'success': False, 'message': f'第{i + 1}行申请单行不存在或不属于该申请单'}), 400
-                if item_row['part_number'] != part_number:
+                if (norm_part(item_row['part_number']) or '') != part_number:
                     cursor.close()
                     return jsonify({'success': False, 'message': f'第{i + 1}行物料 {part_number} 与申请单行 {item_row["part_number"]} 不一致'}), 400
 
@@ -574,7 +575,7 @@ def create_coils(request_id):
             for r in cursor.fetchall():
                 u = (r.get('unit') or '').strip()
                 if u:
-                    item_unit_map[r['part_number']] = u
+                    item_unit_map[norm_part(r['part_number'])] = u
         except Exception:
             pass
         try:
@@ -728,8 +729,8 @@ def _rebind_existing_coil(cursor, it, exist, request_id, siteref, operator, now)
     # 4. 历史卷标（从在库选用的）不允许重新登记（否则会洗掉历史来源标记）
     if exist.get('prev_request_id') is not None:
         return False, None, f"卷标 {coil_id} 是从在库选用的历史卷标，不允许重新登记（请使用「取消选用」）"
-    # 5. 物料一致
-    if exist['part_number'] != it['part_number']:
+    # 5. 物料一致（大小写不敏感：历史数据可能残留小写）
+    if (norm_part(exist['part_number']) or '') != (norm_part(it['part_number']) or ''):
         return False, None, (f"卷标 {coil_id} 的物料为 {exist['part_number']}，"
                              f"与本次录入物料 {it['part_number']} 不一致")
     # 6. 站点一致

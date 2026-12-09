@@ -38,6 +38,7 @@ from app.services.coil_status import refresh_coil_status
 from app.services.csi_service import CSIClient
 from app.services.operation_log import log_operation
 from app.services.unit_convert import convert_from_mm
+from app.utils.normalize import norm_part
 
 external_bp = Blueprint('external', __name__)
 
@@ -227,7 +228,7 @@ def ext_create_consumption():
     if isinstance(site, tuple):
         return site
     coil_id = str(b.get('coil_id') or '').strip()
-    part_number = (b.get('part_number') or '').strip()
+    part_number = norm_part(b.get('part_number'))
     job_order = (b.get('job_order') or '').strip() or None
     job_part_number = (b.get('job_part_number') or '').strip() or None
 
@@ -372,7 +373,7 @@ def ext_create_scrap():
     if isinstance(site, tuple):
         return site
     coil_id = str(b.get('coil_id') or '').strip()
-    part_number = (b.get('part_number') or '').strip()
+    part_number = norm_part(b.get('part_number'))
     job_order = (b.get('job_order') or '').strip() or None
     if not coil_id or not part_number:
         return jsonify({'success': False, 'error': 'coil_id、part_number 为必填项'}), 400
@@ -477,7 +478,7 @@ def ext_create_check():
     if isinstance(site, tuple):
         return site
     job_order = (b.get('job_order') or '').strip()
-    part_number = (b.get('part_number') or '').strip()
+    part_number = norm_part(b.get('part_number'))
     if not job_order or not part_number:
         return jsonify({'success': False, 'error': 'job_order、part_number 为必填项'}), 400
     ctype = 'last' if b.get('check_type') == 'last' else 'first'
@@ -843,7 +844,7 @@ def ext_check_query():
     # 软删除过滤：页面删除的记录（is_deleted=1）不再对生产端可见
     wb_where.append('is_deleted = 0')
     job_order = (request.args.get('job_order') or '').strip()
-    part_number = (request.args.get('part_number') or '').strip()
+    part_number = norm_part(request.args.get('part_number'))
     check_type = (request.args.get('check_type') or '').strip()
     if job_order:
         wb_where.append('job_order = %s')
@@ -1138,7 +1139,7 @@ def ext_create_minpack_request():
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return jsonify({'success': False, 'error': f'第{i+1}行格式错误'}), 400
-        part_number = str(item.get('part_number') or '').strip()
+        part_number = norm_part(item.get('part_number')) or ''
         if not part_number:
             return jsonify({'success': False, 'error': f'第{i+1}行缺少 part_number'}), 400
         qty_raw = item.get('quantity')
@@ -1395,7 +1396,7 @@ def ext_create_job_issue():
 
     b = request.get_json(silent=True) or {}
     job = str(b.get('job') or '').strip()
-    item = str(b.get('item') or '').strip()
+    item = norm_part(b.get('item')) or ''
     lot = str(b.get('lot') or '').strip()
     unit = str(b.get('unit') or '').strip()
     submitter = str(b.get('submitter') or '').strip()

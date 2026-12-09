@@ -112,7 +112,7 @@ function addRow() {
     tr.innerHTML = `
         <td class="text-center item-num">${tbody.children.length + 1}</td>
         <td style="position:relative">
-            <input type="text" class="form-control form-control-sm" id="part_number_${idx}" placeholder="输入Part Number" onblur="checkDuplicatePart(this, ${idx})" list="partList_${idx}">
+            <input type="text" class="form-control form-control-sm" id="part_number_${idx}" placeholder="输入Part Number" style="text-transform: uppercase" oninput="this.value = this.value.toUpperCase()" onblur="checkDuplicatePart(this, ${idx})" list="partList_${idx}">
             <datalist id="partList_${idx}"></datalist>
             <div class="stock-info" id="stock_info_${idx}"></div>
         </td>
@@ -204,7 +204,7 @@ function processCSVTextMinpack() {
         addRow();
         var idx = rowIdx - 1;
 
-        document.getElementById('part_number_' + idx).value = partNumber;
+        document.getElementById('part_number_' + idx).value = partNumber.toUpperCase();
         document.getElementById('quantity_' + idx).value = quantity;
 
         _importErrors[idx] = false;

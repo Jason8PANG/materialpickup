@@ -38,6 +38,8 @@ Thumbs.db
 scripts/backups/
 # 历史订正备份 CSV（scripts/backfill_coil_used_up.py 生成，含业务数据）
 _coil_used_up_backfill_*.csv
+# 物料号大写订正备份 CSV（scripts/backfill_part_upper.py 生成，含业务数据）
+_part_upper_backfill_*.csv
 
 # 重编号脚本备份
 scripts/backups/

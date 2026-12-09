@@ -2,6 +2,7 @@ from flask import Blueprint, request, jsonify, session
 from datetime import datetime
 from app.models import get_db_connection, get_site_filter, STATUS_LABELS
 from app.utils import WhereBuilder
+from app.utils.normalize import norm_part
 from app.config import Config
 from app.routes.approval import generate_approval_token
 from app.services.email_service import send_approval_email
@@ -22,6 +23,11 @@ def create_request():
 
     if not items:
         return jsonify({'success': False, 'message': '请至少添加一行物料明细'}), 400
+
+    # 物料号源头规范化：一律 去空格 + 大写（人工手输可能小写）
+    for item in items:
+        if isinstance(item, dict) and item.get('part_number'):
+            item['part_number'] = norm_part(item['part_number'])
 
     # 校验每行必填
     for i, item in enumerate(items):
@@ -82,7 +88,7 @@ def create_request():
             item_data.append((
                 request_id,
                 item['job_order'].strip(),
-                item['part_number'].strip(),
+                norm_part(item['part_number']),
                 qty,
                 price,
                 total,
@@ -107,7 +113,7 @@ def create_request():
             from concurrent.futures import ThreadPoolExecutor
             # 去重物料
             unique_parts = list(dict.fromkeys(
-                item['part_number'].strip() for item in items if item.get('part_number')
+                norm_part(item['part_number']) for item in items if item.get('part_number')
             ))
             unit_map = {}
             with ThreadPoolExecutor(max_workers=8) as pool:
@@ -165,7 +171,7 @@ def create_request():
                     WHERE ri.job_order = %s AND ri.part_number = %s
                     AND r.id != %s AND r.status IN ('pending_prep','prepping','short','ready_pickup')
                     AND r.is_deleted = 0 LIMIT 5""",
-                    (item['job_order'].strip(), item['part_number'].strip(), request_id)
+                    (item['job_order'].strip(), norm_part(item['part_number']), request_id)
                 )
                 for d in cursor.fetchall():
                     alert_msgs.append(
@@ -685,7 +691,7 @@ def check_duplicate_part():
     if not user:
         return jsonify({'success': False, 'message': '未登录'}), 401
 
-    part_number = request.args.get('part_number', '').strip()
+    part_number = norm_part(request.args.get('part_number', '').strip())
     if not part_number:
         return jsonify({'success': False, 'message': '请输入Part Number'}), 400
 
