@@ -994,6 +994,40 @@ def ext_part_stock(part):
 # ================================================================== #
 #  按库位实时库存查询（逐库位 + 批次明细，可排除 Non-Nettable）
 # ================================================================== #
+@external_bp.route('/api/external/job-materials', methods=['GET'])
+def ext_job_materials():
+    """按工单号 + Suffix 查 SLJobMatls（工单物料行）。
+
+    query：job 必填；suffix 选填（缺省 0，'0000' 自动归一成 0）。
+    返回按 Sequence 升序的物料行：
+      Sequence / Item / ue_GDLDerQtyNeeded / QtyIssued / ue_GDLQtyRemaining /
+      Units / UM / Revision / Backflush / BflushLoc
+    鉴权与站点：同其它外部接口（X-API-Key + X-Site-Ref）。
+    """
+    err = _check_api_key()
+    if err:
+        return err
+    site = _require_site()
+    if isinstance(site, tuple):
+        return site
+    job = (request.args.get('job') or '').strip()
+    suffix = (request.args.get('suffix') or '0').strip()
+    if not job:
+        return jsonify({'success': False, 'error': 'job 必填'}), 400
+    if not re.match(r'^[A-Za-z0-9_.-]+$', job):
+        return jsonify({'success': False, 'error': 'job 格式无效（仅允许字母/数字/._-）'}), 400
+    if suffix and not re.match(r'^\d+$', suffix):
+        return jsonify({'success': False, 'error': 'suffix 格式无效（应为数字）'}), 400
+    try:
+        rows = CSIClient(siteref=site).get_job_materials(job, suffix)
+    except Exception as e:
+        logger.error('[ext] job-materials 查询失败 job=%s suffix=%s site=%s: %s', job, suffix, site, e)
+        return jsonify({'success': False, 'error': f'CSI 工单物料查询失败: {e}'}), 502
+    return jsonify({'success': True, 'data': {
+        'job': job, 'suffix': suffix, 'count': len(rows), 'materials': rows,
+    }})
+
+
 @external_bp.route('/api/external/item-stock/<part>', methods=['GET'])
 def ext_item_stock(part):
     """按库位返回物料实时库存（每个库位一行 + 该库位的批次明细）。

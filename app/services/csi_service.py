@@ -461,6 +461,51 @@ class CSIClient:
             logger.error(f"[CSI] get_job_matl_backflush error job={job} suffix={suffix} item={item}: {e}")
             return None
 
+    def get_job_materials(self, job: str, suffix=0) -> list[dict]:
+        """按工单号 + Suffix 查 SLJobMatls 的全部物料行（按 Sequence 升序）。
+
+        数据源：IDO `SLJobMatls`（工单物料表）。
+        返回字段：Sequence / Item / ue_GDLDerQtyNeeded / QtyIssued /
+                  ue_GDLQtyRemaining / Units / UM / Revision / Backflush / BflushLoc
+        - 数值字段统一转 float（原值可能为 None / 空串）；取不到时返回 None
+        - 查询失败抛异常（调用方转 502），不静默返回空
+        - `job` 已由调用方做字符白名单校验（防注入），此处不再二次校验
+        """
+        job = str(job or '').strip()
+        try:
+            suffix_val = int(suffix) if suffix not in (None, '') else 0
+        except (TypeError, ValueError):
+            suffix_val = 0
+        props = ['Sequence', 'Item', 'ue_GDLDerQtyNeeded', 'QtyIssued',
+                 'ue_GDLQtyRemaining', 'Units', 'UM', 'Revision', 'Backflush', 'BflushLoc']
+        filter_str = f"Job = N'{job}' And Suffix = {suffix_val}"
+        rows = self._get_ido('SLJobMatls', properties=props, filter_str=filter_str) or []
+
+        def _num(v):
+            if v is None or v == '':
+                return None
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        out = []
+        for r in rows:
+            out.append({
+                'sequence': _num(r.get('Sequence')),
+                'item': (str(r.get('Item') or '').strip() or None),
+                'qty_needed': _num(r.get('ue_GDLDerQtyNeeded')),
+                'qty_issued': _num(r.get('QtyIssued')),
+                'qty_remaining': _num(r.get('ue_GDLQtyRemaining')),
+                'units': (str(r.get('Units') or '').strip() or None),
+                'um': (str(r.get('UM') or '').strip() or None),
+                'revision': (str(r.get('Revision') or '').strip() or None),
+                'backflush': (str(r.get('Backflush') or '').strip() or None),
+                'bflush_loc': (str(r.get('BflushLoc') or '').strip() or None),
+            })
+        out.sort(key=lambda x: (x['sequence'] is None, x['sequence'] or 0))
+        return out
+
     def is_job_matl(self, job: str, suffix, item: str) -> bool | None:
         """校验 item 是否属于工单 job/suffix 的 BOM（IDO SLJobMatls）。
 
