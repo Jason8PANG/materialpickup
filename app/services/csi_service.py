@@ -501,7 +501,7 @@ class CSIClient:
                 'um': (str(r.get('UM') or '').strip() or None),
                 'revision': (str(r.get('Revision') or '').strip() or None),
                 'backflush': (str(r.get('Backflush') or '').strip() or None),
-                'bflush_loc': (str(r.get('BflushLoc') or '').strip() or None),
+                'backflush_location': (str(r.get('BflushLoc') or '').strip() or None),
             })
         out.sort(key=lambda x: (x['sequence'] is None, x['sequence'] or 0))
         return out
