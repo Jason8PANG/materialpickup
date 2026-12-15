@@ -1172,6 +1172,83 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_stock error item={item}: {e}")
             return None
 
+    def get_floor_core_items(self, exclude_non_netable: bool = True) -> dict:
+        """Floor-Core 库位所有物料的库存汇总（一次查全部，不指定 item）。
+
+        数据源（实时 IDO）：
+          - ue_NAI_SLLotLocs（批次级）：lot 跟踪物料 → 按 (item, lot) 汇总
+          - SLItemLocs（物料/库位级）：非 lot 跟踪物料 → 按 item 汇总（无批次）
+        合并规则：同一 item 两个源都有时以 SLLotLocs 的批次明细为准（它更细）。
+
+        返回: {'location': 'Floor-Core', 'item_count': N, 'total_qty': X,
+               'items': [{item, unit, qty, lots: [{lot, qty}]}, ...]}（按 qty 倒序）
+        查询失败抛异常（路由层转 502）。
+        """
+        props_lot = ['Item', 'Lot', 'Loc', 'QtyOnHand', 'ItemUM', 'MrbFlag']
+        props_item = ['Item', 'Loc', 'QtyOnHand', 'DerUM', 'ItmUM', 'MrbFlag']
+
+        def _num(v):
+            try:
+                return float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _non_netable(v):
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, (int, float)):
+                return v == 1
+            return str(v or '').strip().lower() in ('1', 'true', 'y', 'yes')
+
+        lot_rows = self._get_ido('ue_NAI_SLLotLocs', properties=props_lot,
+                                 filter_str="Loc = N'Floor-Core' And QtyOnHand > 0") or []
+        item_rows = self._get_ido('SLItemLocs', properties=props_item,
+                                  filter_str="Loc = N'Floor-Core' And QtyOnHand > 0") or []
+
+        agg: dict[str, dict] = {}
+
+        def _put(item, qty, lot=None, unit=None):
+            if not item:
+                return
+            rec = agg.setdefault(str(item), {'item': str(item), 'unit': unit, 'qty': 0.0, 'lots': []})
+            if unit and not rec['unit']:
+                rec['unit'] = unit
+            rec['qty'] += qty
+            if lot:
+                rec['lots'].append({'lot': str(lot), 'qty': round(qty, 4)})
+
+        for r in lot_rows:
+            if exclude_non_netable and _non_netable(r.get('MrbFlag')):
+                continue
+            if 'floor' not in str(r.get('Loc') or '').lower():
+                continue
+            _put(str(r.get('Item') or '').strip(), _num(r.get('QtyOnHand')),
+                 lot=str(r.get('Lot') or '').strip() or None,
+                 unit=str(r.get('ItemUM') or '').strip() or None)
+
+        # 非 lot 跟踪物料（SLLotLocs 没有批次的）从 SLItemLocs 补
+        for r in item_rows:
+            if exclude_non_netable and _non_netable(r.get('MrbFlag')):
+                continue
+            if 'floor' not in str(r.get('Loc') or '').lower():
+                continue
+            it = str(r.get('Item') or '').strip()
+            if it in agg:
+                continue          # SLLotLocs 已有更细粒度，不重复计
+            _put(it, _num(r.get('QtyOnHand')),
+                 unit=(str(r.get('DerUM') or '').strip() or str(r.get('ItmUM') or '').strip() or None))
+
+        items = sorted(agg.values(), key=lambda x: -x['qty'])
+        for it in items:
+            it['qty'] = round(it['qty'], 4)
+            it['lots'].sort(key=lambda x: -x['qty'])
+        return {
+            'location': 'Floor-Core',
+            'item_count': len(items),
+            'total_qty': round(sum(x['qty'] for x in items), 4),
+            'items': items,
+        }
+
     def get_item_locations(self, item: str, exclude_non_netable: bool = True) -> dict:
         """按库位聚合的实时库存（含每个库位的批次明细）。
 

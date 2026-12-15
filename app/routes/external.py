@@ -994,6 +994,32 @@ def ext_part_stock(part):
 # ================================================================== #
 #  按库位实时库存查询（逐库位 + 批次明细，可排除 Non-Nettable）
 # ================================================================== #
+@external_bp.route('/api/external/item-stock', methods=['GET'])
+def ext_item_stock_all():
+    """不传 item：列出该站点 Floor-Core 库位所有物料的库存（每物料一行）。
+
+    数据源（实时 IDO）：SLLotLocs（lot 跟踪，批级）+ SLItemLocs（非 lot 跟踪）合并。
+    query：`exclude_non_netable` 默认 1（排除 MrbFlag=1 的 non-netable）。
+    返回：{location:'Floor-Core', item_count, total_qty, items:[{item,unit,qty,lots}]}
+    """
+    err = _check_api_key()
+    if err:
+        return err
+    site = _require_site()
+    if isinstance(site, tuple):
+        return site
+    raw_flag = (request.args.get('exclude_non_netable') or '1').strip().lower()
+    exclude_non_netable = raw_flag not in ('0', 'false', 'no', 'n')
+    try:
+        data = CSIClient(siteref=site).get_floor_core_items(exclude_non_netable=exclude_non_netable)
+    except Exception as e:
+        logger.error('[ext] item-stock(全量) 查询失败 site=%s: %s', site, e)
+        return jsonify({'success': False, 'error': f'CSI Floor-Core 库存查询失败: {e}'}), 502
+    logger.info('[ext] item-stock(全量) site=%s item_count=%d total_qty=%s',
+                site, data.get('item_count'), data.get('total_qty'))
+    return jsonify({'success': True, 'data': {'site': site, **data}})
+
+
 @external_bp.route('/api/external/job-materials', methods=['GET'])
 def ext_job_materials():
     """按工单号 + Suffix 查 SLJobMatls（工单物料行）。
