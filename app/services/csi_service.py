@@ -461,11 +461,17 @@ class CSIClient:
             logger.error(f"[CSI] get_job_matl_backflush error job={job} suffix={suffix} item={item}: {e}")
             return None
 
-    def get_job_materials(self, job: str, suffix=0) -> list[dict]:
-        """按工单号 + Suffix 查 SLJobMatls 的全部物料行（按 Sequence 升序）。
+    def get_job_materials(self, job: str | None = None, suffix=0) -> list[dict]:
+        """查 SLJobMatls 的工单物料行（按 Sequence 升序）。
 
-        数据源：IDO `SLJobMatls`（工单物料表）。
-        返回字段：Sequence / Item / ue_GDLDerQtyNeeded / QtyIssued /
+        两种用法：
+        1) 传 job（+suffix）→ 精确查该工单的物料行（原逻辑）
+        2) **job 为空** → 只查「未发完」的：`JobStat = 'R'`（已放行）且
+           `ue_GDLQtyRemaining > 0`，返回所有工单的待发料行（跨工单，按 job/suffix/sequence 排）
+           加 `JobStat='R'` 是为了缩小 IDO 扫描量、提速。
+
+        数据源：IDO `SLJobMatls`（工单物料表，实时）。
+        返回字段：job / suffix / job_stat / Sequence / Item / ue_GDLDerQtyNeeded / QtyIssued /
                   ue_GDLQtyRemaining / Units / UM / Revision / Backflush / BflushLoc
         - 数值字段统一转 float（原值可能为 None / 空串）；取不到时返回 None
         - 查询失败抛异常（调用方转 502），不静默返回空
@@ -476,9 +482,14 @@ class CSIClient:
             suffix_val = int(suffix) if suffix not in (None, '') else 0
         except (TypeError, ValueError):
             suffix_val = 0
-        props = ['Sequence', 'Item', 'ue_GDLDerQtyNeeded', 'QtyIssued',
+        props = ['Job', 'Suffix', 'JobStat', 'Sequence', 'Item', 'ue_GDLDerQtyNeeded', 'QtyIssued',
                  'ue_GDLQtyRemaining', 'Units', 'UM', 'Revision', 'Backflush', 'BflushLoc']
-        filter_str = f"Job = N'{job}' And Suffix = {suffix_val}"
+        if job:
+            filter_str = f"Job = N'{job}' And Suffix = {suffix_val}"
+        else:
+            # 未传 job：默认带出「还没发完」的工单物料行。
+            # JobStat='R'(Released) 缩小扫描范围，配合 ue_GDLQtyRemaining > 0 筛未发完。
+            filter_str = "JobStat = N'R' And ue_GDLQtyRemaining > 0"
         rows = self._get_ido('SLJobMatls', properties=props, filter_str=filter_str) or []
 
         def _num(v):
@@ -492,6 +503,9 @@ class CSIClient:
         out = []
         for r in rows:
             out.append({
+                'job': (str(r.get('Job') or '').strip() or None),
+                'suffix': (str(r.get('Suffix') or '').strip() or None),
+                'job_stat': (str(r.get('JobStat') or '').strip() or None),
                 'sequence': _num(r.get('Sequence')),
                 'item': (str(r.get('Item') or '').strip() or None),
                 'qty_needed': _num(r.get('ue_GDLDerQtyNeeded')),
@@ -503,7 +517,10 @@ class CSIClient:
                 'backflush': (str(r.get('Backflush') or '').strip() or None),
                 'backflush_location': (str(r.get('BflushLoc') or '').strip() or None),
             })
-        out.sort(key=lambda x: (x['sequence'] is None, x['sequence'] or 0))
+        if job:
+            out.sort(key=lambda x: (x['sequence'] is None, x['sequence'] or 0))
+        else:
+            out.sort(key=lambda x: (x['job'] or '', x['suffix'] or '', x['sequence'] is None, x['sequence'] or 0))
         return out
 
     def is_job_matl(self, job: str, suffix, item: str) -> bool | None:

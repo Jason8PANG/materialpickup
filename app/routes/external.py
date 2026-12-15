@@ -1012,11 +1012,9 @@ def ext_job_materials():
         return site
     job = (request.args.get('job') or '').strip()
     suffix = (request.args.get('suffix') or '0').strip()
-    if not job:
-        return jsonify({'success': False, 'error': 'job 必填'}), 400
-    if not re.match(r'^[A-Za-z0-9_.-]+$', job):
+    if job and not re.match(r'^[A-Za-z0-9_.-]+$', job):
         return jsonify({'success': False, 'error': 'job 格式无效（仅允许字母/数字/._-）'}), 400
-    if suffix and not re.match(r'^\d+$', suffix):
+    if job and suffix and not re.match(r'^\d+$', suffix):
         return jsonify({'success': False, 'error': 'suffix 格式无效（应为数字）'}), 400
     try:
         rows = CSIClient(siteref=site).get_job_materials(job, suffix)
@@ -1024,7 +1022,9 @@ def ext_job_materials():
         logger.error('[ext] job-materials 查询失败 job=%s suffix=%s site=%s: %s', job, suffix, site, e)
         return jsonify({'success': False, 'error': f'CSI 工单物料查询失败: {e}'}), 502
     return jsonify({'success': True, 'data': {
-        'job': job, 'suffix': suffix, 'count': len(rows), 'materials': rows,
+        'job': job or None, 'suffix': suffix if job else None,
+        'mode': ('job' if job else 'pending_remaining'),
+        'count': len(rows), 'materials': rows,
     }})
 
 
