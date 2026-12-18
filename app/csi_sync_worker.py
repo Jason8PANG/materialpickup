@@ -1075,7 +1075,7 @@ def _qty_text(value):
         qty = float(value)
     except (TypeError, ValueError):
         return str(value)
-    return str(int(qty)) if qty.is_integer() else str(round(qty, 4))
+    return str(int(qty)) if qty.is_integer() else str(round(qty, 6))
 
 
 def location_snapshot(site, item):
@@ -1123,6 +1123,8 @@ def location_snapshot(site, item):
 
 def _deduct_snapshot(snapshot, lot, to_loc, qty):
     """校验通过后在内存快照扣减：by_lot 与（命中时）by_loc 都要扣，同组后续行看到余量"""
+    # 容差 1e-4：与显示精度(6位)对齐，避免「显示相等却判定不足」的假失败
+    # （如 avail=4.83599 vs qty=4.836，round(4) 后都显示 4.836）
     by_lot = snapshot.get('by_lot') or {}
     by_loc = snapshot.get('by_loc') or {}
     if by_lot.get(lot) is not None:
@@ -1160,7 +1162,7 @@ def check_location_available(repo, row, snapshot, stats):
     total = by_lot.get(lot)
 
     if not to_loc:
-        if total is None or total + 1e-9 < qty:
+        if total is None or total + 1e-4 < qty:
             _fail(repo, row,
                   f'该批次可用量不足（需 {_qty_text(qty)}，'
                   f'可用 {_qty_text(total if total is not None else 0)}）', stats)
@@ -1171,7 +1173,7 @@ def check_location_available(repo, row, snapshot, stats):
     key = (lot, to_loc.lower())
     if key in by_loc:
         avail = by_loc[key]
-        if avail + 1e-9 < qty:
+        if avail + 1e-4 < qty:
             _fail(repo, row,
                   f'库位 {to_loc} 该批次可用量不足（需 {_qty_text(qty)}，'
                   f'可用 {_qty_text(avail)}）', stats)
@@ -1180,7 +1182,7 @@ def check_location_available(repo, row, snapshot, stats):
         return True
 
     # 该库位没有这个批次：退一步看全库位合计（料可能散放在其它货架）
-    if total is not None and total + 1e-9 >= qty:
+    if total is not None and total + 1e-4 >= qty:
         logger.warning('CSI 同步：库位 %s 无该批次 %s，但该 lot 全库位合计 %s 足够（需 %s），'
                        '放行 id=%s', to_loc, lot, _qty_text(total), _qty_text(qty),
                        row.get('id'))
