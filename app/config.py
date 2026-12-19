@@ -82,7 +82,7 @@ class Config:
     CSI_REASON_CODE = os.environ.get('CSI_REASON_CODE', 'C1N')
     CSI_WAREHOUSE_MAP = {'310': os.environ.get('CSI_WAREHOUSE_310', 'C1M1'),
                          '410': os.environ.get('CSI_WAREHOUSE_410', 'M1M1'),
-                         '330': os.environ.get('CSI_WAREHOUSE_330', '')}
+                         '330': os.environ.get('CSI_WAREHOUSE_330', 'C2M1')}
     CSI_ALERT_EMAIL = os.environ.get('CSI_ALERT_EMAIL', 'jason.pang@nai-group.com')
     CSI_SYNC_INTERVAL = int(os.environ.get('CSI_SYNC_INTERVAL', '60'))
     # SLItems.LotTracked 查询结果进程内缓存秒数（job-issue 判断物料是否批号跟踪）
