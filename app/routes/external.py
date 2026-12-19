@@ -1031,8 +1031,8 @@ def ext_warehouse_stock():
 
     数据源：实时 IDO `SLItemLocs`（QtyOnHand>0 且 MrbFlag<>1），本地再排除 loc 含 floor。
     返回：{site, scope:'warehouse', item_count, total_qty, items:[{item,unit,qty,locations}]}
-    query：`refresh=1` 强制跳过缓存重新拉（默认缓存 5 分钟）。
-    注：全量 IDO 查询约 70 秒，首次请求较慢；之后 5 分钟内走缓存秒回。
+    query：`refresh=1` 强制跳过缓存重新拉（默认缓存 10 分钟）。
+    注：全量 IDO 查询约 40~70 秒，首次请求较慢；之后 10 分钟内走缓存秒回（全量返回，不分页）。
     """
     err = _check_api_key()
     if err:
