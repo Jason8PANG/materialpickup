@@ -1020,9 +1020,9 @@ def ext_item_stock_all():
     return jsonify({'success': True, 'data': {'site': site, **data}})
 
 
-# 仓库库存全量查询（排除 floor/non-nettable）结果缓存：IDO 全量约 70s，缓存 5 分钟
+# 仓库库存全量查询（排除 floor/non-nettable）结果缓存：IDO 全量约 40~70s，缓存 10 分钟
 _WAREHOUSE_CACHE = {}
-_WAREHOUSE_CACHE_TTL = 300
+_WAREHOUSE_CACHE_TTL = 600
 
 
 @external_bp.route('/api/external/warehouse-stock', methods=['GET'])
