@@ -148,7 +148,7 @@ class Config:
     # 可通过环境变量 CSI_WHSE_310、CSI_WHSE_410 覆盖
     SITE_CSI_WHSE = {
         '310': os.environ.get('CSI_WHSE_310', 'S301'),
-        '330': os.environ.get('CSI_WHSE_330', ''),
+        '330': os.environ.get('CSI_WHSE_330', 'S330'),
         '410': os.environ.get('CSI_WHSE_410', 'S401'),
     }
 
