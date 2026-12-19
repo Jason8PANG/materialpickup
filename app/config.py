@@ -81,7 +81,8 @@ class Config:
     CSI_TO_LOCATION = os.environ.get('CSI_TO_LOCATION', 'Floor-Core')
     CSI_REASON_CODE = os.environ.get('CSI_REASON_CODE', 'C1N')
     CSI_WAREHOUSE_MAP = {'310': os.environ.get('CSI_WAREHOUSE_310', 'C1M1'),
-                         '410': os.environ.get('CSI_WAREHOUSE_410', 'M1M1')}
+                         '410': os.environ.get('CSI_WAREHOUSE_410', 'M1M1'),
+                         '330': os.environ.get('CSI_WAREHOUSE_330', '')}
     CSI_ALERT_EMAIL = os.environ.get('CSI_ALERT_EMAIL', 'jason.pang@nai-group.com')
     CSI_SYNC_INTERVAL = int(os.environ.get('CSI_SYNC_INTERVAL', '60'))
     # SLItems.LotTracked 查询结果进程内缓存秒数（job-issue 判断物料是否批号跟踪）
@@ -132,12 +133,14 @@ class Config:
     # 站点配置
     SITE_CONFIG = {
         '310': '苏州工厂 (Suzhou Plant 1)',
+        '330': '苏州二厂 (Suzhou Plant 2)',
         '410': '槟城工厂 (Penang Plant)'
     }
 
     # 根据站点映射 CSI Company
     SITE_CSI_COMPANY = {
         '310': 'NAIGROUP_PRD_310',
+        '330': 'NAIGROUP_PRD_330',
         '410': 'NAIGROUP_PRD_410',
     }
 
@@ -145,6 +148,7 @@ class Config:
     # 可通过环境变量 CSI_WHSE_310、CSI_WHSE_410 覆盖
     SITE_CSI_WHSE = {
         '310': os.environ.get('CSI_WHSE_310', 'S301'),
+        '330': os.environ.get('CSI_WHSE_330', ''),
         '410': os.environ.get('CSI_WHSE_410', 'S401'),
     }
 

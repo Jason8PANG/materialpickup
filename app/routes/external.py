@@ -102,7 +102,7 @@ def _resolve_site():
     site = _normalize_site(site_val)
     if site:
         return site, None
-    return None, '缺少或无效的站点标识（X-Site-Ref），可选站点: 310, 410'
+    return None, '缺少或无效的站点标识（X-Site-Ref），可选站点: ' + ', '.join(Config.SITE_CONFIG.keys())
 
 
 def _require_site():
