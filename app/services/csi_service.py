@@ -1172,6 +1172,61 @@ class CSIClient:
             logger.error(f"[CSI] get_lot_stock error item={item}: {e}")
             return None
 
+    def get_warehouse_items(self) -> dict:
+        """仓库库位所有物料的库存汇总（**排除 Floor 库位与 Non-Nettable 库位**）。
+
+        数据源：IDO `SLItemLocs`（物料/库位余额表，覆盖全部物料——含 lot 跟踪；
+        它本身不含批次维度，故本接口只给物料×库位汇总，不带 lots 明细）。
+
+        过滤：
+          - IDO 侧：`QtyOnHand > 0 And (MrbFlag IS NULL Or MrbFlag <> 1)`（排除 non-nettable）
+          - 本地：`loc` 含 'floor'（大小写不敏感）一律排除（车间在制库位）
+
+        返回:
+          {'scope': 'warehouse', 'item_count': N, 'total_qty': X,
+           'items': [{item, unit, qty, locations: [{loc, qty}]}]}（按 qty 倒序）
+        查询失败抛异常（调用方转 502）。
+        """
+        cols = ['Item', 'Loc', 'QtyOnHand', 'DerUM', 'ItmUM', 'MrbFlag']
+        rows = self._get_ido(
+            'SLItemLocs', properties=cols,
+            filter_str="QtyOnHand > 0 And (MrbFlag IS NULL Or MrbFlag <> 1)") or []
+
+        def _num(v):
+            try:
+                return float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        agg: dict[str, dict] = {}
+        for r in rows:
+            loc = str(r.get('Loc') or '').strip()
+            if not loc or 'floor' in loc.lower():
+                continue
+            item = str(r.get('Item') or '').strip()
+            if not item:
+                continue
+            qty = _num(r.get('QtyOnHand'))
+            if qty <= 0:
+                continue
+            rec = agg.setdefault(item, {'item': item, 'unit': None, 'qty': 0.0, 'locations': []})
+            if not rec['unit']:
+                rec['unit'] = (str(r.get('DerUM') or '').strip()
+                               or str(r.get('ItmUM') or '').strip() or None)
+            rec['qty'] += qty
+            rec['locations'].append({'loc': loc, 'qty': round(qty, 4)})
+
+        items = sorted(agg.values(), key=lambda x: -x['qty'])
+        for it in items:
+            it['qty'] = round(it['qty'], 4)
+            it['locations'].sort(key=lambda x: -x['qty'])
+        return {
+            'scope': 'warehouse',
+            'item_count': len(items),
+            'total_qty': round(sum(x['qty'] for x in items), 4),
+            'items': items,
+        }
+
     def get_floor_core_items(self, exclude_non_netable: bool = True) -> dict:
         """Floor-Core 库位所有物料的库存汇总（一次查全部，不指定 item）。
 

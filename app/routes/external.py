@@ -1020,6 +1020,45 @@ def ext_item_stock_all():
     return jsonify({'success': True, 'data': {'site': site, **data}})
 
 
+# 仓库库存全量查询（排除 floor/non-nettable）结果缓存：IDO 全量约 70s，缓存 5 分钟
+_WAREHOUSE_CACHE = {}
+_WAREHOUSE_CACHE_TTL = 300
+
+
+@external_bp.route('/api/external/warehouse-stock', methods=['GET'])
+def ext_warehouse_stock():
+    """仓库所有物料库存（**排除 Floor 库位与 Non-Nettable 库位**）。
+
+    数据源：实时 IDO `SLItemLocs`（QtyOnHand>0 且 MrbFlag<>1），本地再排除 loc 含 floor。
+    返回：{site, scope:'warehouse', item_count, total_qty, items:[{item,unit,qty,locations}]}
+    query：`refresh=1` 强制跳过缓存重新拉（默认缓存 5 分钟）。
+    注：全量 IDO 查询约 70 秒，首次请求较慢；之后 5 分钟内走缓存秒回。
+    """
+    err = _check_api_key()
+    if err:
+        return err
+    site = _require_site()
+    if isinstance(site, tuple):
+        return site
+    import time as _t
+    force = (request.args.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
+    now = _t.time()
+    cached = _WAREHOUSE_CACHE.get(site)
+    if not force and cached and now - cached[1] < _WAREHOUSE_CACHE_TTL:
+        data = cached[0]
+        logger.info('[ext] warehouse-stock site=%s 缓存命中 item_count=%d', site, data.get('item_count'))
+    else:
+        try:
+            data = CSIClient(siteref=site).get_warehouse_items()
+        except Exception as e:
+            logger.error('[ext] warehouse-stock 查询失败 site=%s: %s', site, e)
+            return jsonify({'success': False, 'error': f'CSI 仓库库存查询失败: {e}'}), 502
+        _WAREHOUSE_CACHE[site] = (data, now)
+        logger.info('[ext] warehouse-stock site=%s 刷新 item_count=%d total_qty=%s',
+                    site, data.get('item_count'), data.get('total_qty'))
+    return jsonify({'success': True, 'data': {'site': site, **data}})
+
+
 @external_bp.route('/api/external/job-materials', methods=['GET'])
 def ext_job_materials():
     """按工单号 + Suffix 查 SLJobMatls（工单物料行）。
