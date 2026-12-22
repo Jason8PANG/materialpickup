@@ -374,9 +374,9 @@ def get_request(request_id):
             )
             return_items = cursor.fetchall()
 
-        # 特殊领用：3 级并行审批进度（不返回 token）
+        # 特殊领用 / 特殊退库：3 级并行审批进度（不返回 token）
         approvals = []
-        if row.get('request_type') == 'special_issue':
+        if row.get('request_type') in ('special_issue', 'special_return'):
             cursor.execute(
                 "SELECT id, role_code, role_name, approver_name, ad_account, email, "
                 "status, approve_time, comment, created_at, updated_at "
@@ -384,6 +384,18 @@ def get_request(request_id):
                 (request_id,)
             )
             approvals = cursor.fetchall() or []
+
+        # 备料完成时选的 Reason Code（Infor Reason Code）→ code / description
+        reason_info = None
+        if row.get('reason_code'):
+            cursor.execute(
+                "SELECT code, description, inventory_adjustment, unit_code_1 "
+                "FROM kr_reason_code WHERE code = %s",
+                (row['reason_code'],)
+            )
+            rr = cursor.fetchone()
+            if rr:
+                reason_info = dict(rr)
 
         # 特殊领用明细：reason_code → 中文原因名
         reason_codes = sorted({it.get('reason_code') for it in items if it.get('reason_code')})
@@ -405,6 +417,8 @@ def get_request(request_id):
     result['item_count'] = len(items)
     result['return_items'] = return_items
     result['approvals'] = approvals
+    result['reason_info'] = reason_info
+    result['reason_desc'] = (reason_info or {}).get('description') or ''
     # 计算总金额
     total_amount = 0
     for item in items:
@@ -413,6 +427,19 @@ def get_request(request_id):
     result['total_amount'] = round(total_amount, 2)
 
     return jsonify({'success': True, 'request': result, 'logs': logs})
+
+
+def _fill_reason_desc(cursor, rows):
+    """批量补 reason_desc（Reason Code 描述），用于列表展示。"""
+    codes = sorted({r.get('reason_code') for r in rows if r.get('reason_code')})
+    if not codes:
+        return
+    ph = ','.join(['%s'] * len(codes))
+    cursor.execute(f"SELECT code, description FROM kr_reason_code WHERE code IN ({ph})", codes)
+    desc_map = {r['code']: r['description'] for r in (cursor.fetchall() or [])}
+    for r in rows:
+        if r.get('reason_code'):
+            r['reason_desc'] = desc_map.get(r['reason_code']) or ''
 
 
 @request_bp.route('/api/requests', methods=['GET'])
@@ -462,6 +489,8 @@ def list_requests():
             params + [size, offset]
         )
         rows = cursor.fetchall()
+        rows = [dict(row) for row in rows]
+        _fill_reason_desc(cursor, rows)
         cursor.close()
 
     result = []
@@ -539,6 +568,8 @@ def history():
             params + [size, offset]
         )
         rows = cursor.fetchall()
+        rows = [dict(row) for row in rows]
+        _fill_reason_desc(cursor, rows)
         cursor.close()
 
     result = []
@@ -637,7 +668,7 @@ def records():
         offset = (page - 1) * size
         sql = f"""SELECT r.id, r.requester, r.request_time, r.supervisor, r.approve_time,
             r.warehouse_operator, r.signer, r.sign_time, r.siteref, r.status,
-            r.short_reason, r.remark,
+            r.short_reason, r.remark, r.request_type, r.reason_code,
             i.job_order, i.part_number, i.quantity, i.price, i.total_amount,
             i.stock_qty, i.short_reason as item_short_reason
             FROM kr_material_request r 
@@ -647,6 +678,8 @@ def records():
             LIMIT %s OFFSET %s"""
         cursor.execute(sql, params + [size, offset])
         rows = cursor.fetchall()
+        rows = [dict(row) for row in rows]
+        _fill_reason_desc(cursor, rows)
         cursor.close()
 
     result = []

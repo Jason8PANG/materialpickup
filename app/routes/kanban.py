@@ -90,7 +90,8 @@ def get_kanban_cards():
                     _rt = row.get('request_type')
                     card['request_type_label'] = (
                         '最小包装' if _rt == 'minpack'
-                        else ('特殊领用' if _rt == 'special_issue' else '领料')
+                        else ('特殊领用' if _rt == 'special_issue'
+                              else ('特殊退库' if _rt == 'special_return' else '领料'))
                     )
                 # 决定按钮
                 if user['role'] == 'warehouse':

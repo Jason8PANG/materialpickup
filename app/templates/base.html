@@ -28,7 +28,7 @@
                     </li>
                     {% endif %}
                     {# 菜单可见性统一走角色—页面权限矩阵（admin 恒可见）；分组内任一子项可见则显示该下拉 #}
-                    {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('return_new') or can_access_page('wire_count') %}
+                    {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('request_special_return') or can_access_page('return_new') or can_access_page('wire_count') %}
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
                             <i class="fas fa-plus-circle me-1"></i><span data-i18n="nav.new">新建</span>
@@ -43,10 +43,13 @@
                             {% if can_access_page('request_special') %}
                             <li><a class="dropdown-item" href="/request/special/new"><i class="fas fa-star me-2"></i><span data-i18n="nav.new_special">特殊领用物料申请</span></a></li>
                             {% endif %}
+                            {% if can_access_page('request_special_return') %}
+                            <li><a class="dropdown-item" href="/request/special-return/new"><i class="fas fa-star-half-alt me-2"></i><span data-i18n="nav.new_special_return">特殊领用物料退库申请</span></a></li>
+                            {% endif %}
                             {% if can_access_page('return_new') %}
                             <li><a class="dropdown-item" href="/return/new"><i class="fas fa-undo-alt me-2"></i><span data-i18n="nav.new_return">新建物料退料申请</span></a></li>
                             {% endif %}
-                            {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('return_new') %}
+                            {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('request_special_return') or can_access_page('return_new') %}
                             <li><hr class="dropdown-divider"></li>
                             {% endif %}
                             {% if can_access_page('wire_count') %}

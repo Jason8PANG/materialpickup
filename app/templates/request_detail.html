@@ -25,6 +25,14 @@
                 <div class="card-body">
                     <div class="row g-3">
                         <div class="col-md-3">
+                            <label class="text-muted small">申请类型</label>
+                            <p class="mb-0"><span class="badge bg-warning text-dark" id="detailRequestType">-</span></p>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="text-muted small">Reason Code</label>
+                            <p class="mb-0 fw-bold" id="detailReasonCode">-</p>
+                        </div>
+                        <div class="col-md-3">
                             <label class="text-muted small" data-i18n="detail.requester">申请人</label>
                             <p class="fw-bold mb-0" id="detailRequester">-</p>
                         </div>
@@ -79,7 +87,7 @@
             <!-- 特殊领用：3 级并行审批进度（制造主管 / 计划员 / 成本会计，任意顺序） -->
             <div class="card shadow-sm mb-3 d-none" id="specialApprovalsCard">
                 <div class="card-header bg-white py-3">
-                    <h5 class="mb-0"><i class="fas fa-user-check me-2 text-warning"></i>特殊领用并行审批进度
+                    <h5 class="mb-0"><i class="fas fa-user-check me-2 text-warning"></i>特殊领用/退库并行审批进度
                         <small class="text-muted fw-normal ms-2">3 级并行：任意顺序，全部同意后进入仓库备料；任一人驳回则整单驳回</small>
                     </h5>
                 </div>
@@ -194,6 +202,11 @@
                                     <label class="form-label" id="extraLabel"></label>
                                     <textarea class="form-control" id="extraInput" rows="3"></textarea>
                                 </div>
+                            </div>
+                            <div id="actionReasonWrap" class="d-none mt-2">
+                                <label class="form-label fw-bold">Reason Code <span class="text-danger">*</span></label>
+                                <select class="form-select" id="actionReasonCode"></select>
+                                <div class="form-text">备料完成将按所选 Reason Code 入队 CSI 杂项接口（整单统一）</div>
                             </div>
                         </div>
                         <div class="modal-footer">
@@ -523,6 +536,7 @@ function loadRequestDetail() {
     apiGet('/api/requests/' + REQUEST_ID, function (resp) {
         document.getElementById('detailLoading').classList.add('d-none');
         document.getElementById('detailContent').classList.remove('d-none');
+        window.__currentRequestType = resp.request.request_type || '';
         renderDetail(resp.request, resp.logs);
         if (resp.request.request_type === 'return') {
             // 退料单只有退料清单，隐藏「物料明细」标题与表格
@@ -1376,9 +1390,10 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 });
 
-function doAction(requestId, action) {
+function doAction(requestId, action, reqType) {
     currentRequestId = requestId;
     currentAction = action;
+    currentRequestType = reqType || window.__currentRequestType || '';
 
     const actionNames = {
         'approve': __('action.approve'),
@@ -1389,12 +1404,19 @@ function doAction(requestId, action) {
         'short': __('action.short'),
         'sign': __('action.sign'),
         'confirm_return': __('action.confirm_return'),
-        'reject_return': __('action.reject_return')
+        'reject_return': __('action.reject_return'),
+        'cancel_prep': __('action.cancel_prep') || '取消备料'
     };
 
     document.getElementById('actionModalTitle').textContent = actionNames[action] || action;
     document.getElementById('actionModalText').textContent = __('action.confirm_text').replace('{action}', actionNames[action] || action);
     document.getElementById('actionModalExtra').classList.add('d-none');
+    var reasonWrap = document.getElementById('actionReasonWrap');
+    if (reasonWrap) reasonWrap.classList.add('d-none');
+    if (action === 'complete_prep' && (currentRequestType === 'special_issue' || currentRequestType === 'special_return')) {
+        if (reasonWrap) reasonWrap.classList.remove('d-none');
+        loadActionReasonCodes();
+    }
 
     if (action === 'sign') {
         // 签字操作 → 打开签字板
@@ -1425,6 +1447,22 @@ function doAction(requestId, action) {
     actionModal.show();
 }
 
+function loadActionReasonCodes() {
+    var sel = document.getElementById('actionReasonCode');
+    if (!sel) return;
+    sel.innerHTML = '<option value="">加载中...</option>';
+    apiGet('/api/reason-codes', function (resp) {
+        var rows = resp.data || [];
+        var html = '<option value="">请选择 Reason Code</option>';
+        rows.forEach(function (r) {
+            html += '<option value="' + escapeHtml(r.code) + '">' + escapeHtml(r.code) + ' - ' + escapeHtml(r.description) + '</option>';
+        });
+        sel.innerHTML = html;
+    }, function (err) {
+        sel.innerHTML = '<option value="">加载失败：' + escapeHtml(err.message || '') + '</option>';
+    });
+}
+
 function confirmAction() {
     const extraInput = document.getElementById('extraInput');
     const comment = extraInput ? extraInput.value.trim() : '';
@@ -1432,6 +1470,16 @@ function confirmAction() {
     if ((currentAction === 'reject' || currentAction === 'short' || currentAction === 'reject_return') && !comment) {
         showToast('error', __('action.required'));
         return;
+    }
+    var isSpecial = (currentRequestType === 'special_issue' || currentRequestType === 'special_return');
+    var reasonCode = '';
+    if (currentAction === 'complete_prep' && isSpecial) {
+        var sel = document.getElementById('actionReasonCode');
+        reasonCode = sel ? sel.value : '';
+        if (!reasonCode) {
+            showToast('error', '请选择 Reason Code');
+            return;
+        }
     }
 
     actionModal.hide();
@@ -1444,6 +1492,7 @@ function confirmAction() {
         'back_to_prepping': '/api/requests/' + currentRequestId + '/back-to-prepping',
         'restore_from_short': '/api/requests/' + currentRequestId + '/restore-from-short',
         'cancel': '/api/requests/' + currentRequestId + '/cancel',
+        'cancel_prep': '/api/requests/' + currentRequestId + '/cancel-prep',
         'short': '/api/requests/' + currentRequestId + '/short',
         'sign': '/api/requests/' + currentRequestId + '/sign',
         'confirm_return': '/api/returns/' + currentRequestId + '/confirm',
@@ -1454,7 +1503,8 @@ function confirmAction() {
         'approve': {comment: comment},
         'reject': {comment: comment},
         'short': {short_reason: comment},
-        'reject_return': {reason: comment}
+        'reject_return': {reason: comment},
+        'complete_prep': (isSpecial && reasonCode) ? {reason_code: reasonCode} : {}
     };
 
     apiPost(urlMap[currentAction], dataMap[currentAction] || {}, function (resp) {

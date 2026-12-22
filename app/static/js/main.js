@@ -1,5 +1,6 @@
 /* ========== 通用 API 工具 ========== */
 const BASE = '';
+let currentRequestType = '';
 
 function apiGet(url, onSuccess, onError) {
     fetch(BASE + url, {headers: {'X-Lang': getLang()}})
@@ -79,6 +80,18 @@ function showToast(type, message) {
 
 function showError(resp) {
     showToast('error', resp.message || '操作失败');
+}
+
+/* ========== 申请类型文案 ========== */
+function requestTypeLabel(rt) {
+    if (rt === 'minpack') return '最小包装';
+    if (rt === 'special_issue') return '特殊领用';
+    if (rt === 'special_return') return '特殊退库';
+    if (rt === 'return') return '退料';
+    return '按需领料';
+}
+function isSpecialType(rt) {
+    return rt === 'special_issue' || rt === 'special_return';
 }
 
 /* ========== 显示加载 ========== */
@@ -201,7 +214,7 @@ function renderKanban(data) {
                 } else if (action === 'start_prep') {
                     actionHtml += `<button class="btn btn-warning btn-sm" onclick="event.stopPropagation();doAction(${card.id},'start_prep')">${__('action.start_prep')}</button>`;
                 } else if (action === 'complete_prep') {
-                    actionHtml += `<button class="btn btn-success btn-sm" onclick="event.stopPropagation();doAction(${card.id},'complete_prep')">${__('action.complete_prep')}</button>`;
+                    actionHtml += `<button class="btn btn-success btn-sm" onclick="event.stopPropagation();doAction(${card.id},'complete_prep','${card.request_type || ''}')">${__('action.complete_prep')}</button>`;
                 } else if (action === 'short') {
                     actionHtml += `<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();doAction(${card.id},'short')">${__('action.short')}</button>`;
                 } else if (action === 'sign') {
@@ -247,6 +260,7 @@ function renderKanban(data) {
                 <div class="card-header-row">
                     ${card.request_type_label === '退料' ? '<span class="badge bg-info me-1">退料</span>' : ''}
                     ${card.request_type_label === '特殊领用' ? '<span class="badge bg-warning text-dark me-1"><i class="fas fa-star"></i> 特殊领用</span>' : ''}
+                    ${card.request_type_label === '特殊退库' ? '<span class="badge bg-warning text-dark me-1"><i class="fas fa-star"></i> 特殊退库</span>' : ''}
                     <div class="card-job-list">${card.is_urgent ? '<span class="badge bg-danger me-1"><i class="fas fa-exclamation-triangle"></i> ' + __('kanban.urgent') + '</span>' : ''}${jobDisplay}</div>
                     <span class="card-item-badge badge bg-secondary">${itemCount} ${__('kanban.item_count')}</span>
                 </div>
@@ -291,9 +305,10 @@ function filterMobileKanban(status) {
 }
 
 /* ========== 操作处理 ========== */
-function doAction(requestId, action) {
+function doAction(requestId, action, reqType) {
     currentRequestId = requestId;
     currentAction = action;
+    currentRequestType = reqType || currentRequestType || '';
 
     const actionNames = {
         'approve': __('action.approve'),
@@ -304,12 +319,19 @@ function doAction(requestId, action) {
         'short': __('action.short'),
         'sign': __('action.sign'),
         'confirm_return': __('action.confirm_return'),
-        'reject_return': __('action.reject_return')
+        'reject_return': __('action.reject_return'),
+        'cancel_prep': __('action.cancel_prep') || '取消备料'
     };
 
     document.getElementById('actionModalTitle').textContent = actionNames[action] || action;
     document.getElementById('actionModalText').textContent = __('action.confirm_text').replace('{action}', actionNames[action] || action);
     document.getElementById('actionModalExtra').classList.add('d-none');
+    var reasonWrap = document.getElementById('actionReasonWrap');
+    if (reasonWrap) reasonWrap.classList.add('d-none');
+    if (action === 'complete_prep' && isSpecialType(currentRequestType)) {
+        if (reasonWrap) reasonWrap.classList.remove('d-none');
+        loadActionReasonCodes();
+    }
 
     if (action === 'reject') {
         document.getElementById('actionModalExtra').classList.remove('d-none');
@@ -332,6 +354,22 @@ function doAction(requestId, action) {
     actionModal.show();
 }
 
+function loadActionReasonCodes() {
+    var sel = document.getElementById('actionReasonCode');
+    if (!sel) return;
+    sel.innerHTML = '<option value="">加载中...</option>';
+    apiGet('/api/reason-codes', function (resp) {
+        var rows = resp.data || [];
+        var html = '<option value="">请选择 Reason Code</option>';
+        rows.forEach(function (r) {
+            html += '<option value="' + escapeHtml(r.code) + '">' + escapeHtml(r.code) + ' - ' + escapeHtml(r.description) + '</option>';
+        });
+        sel.innerHTML = html;
+    }, function (err) {
+        sel.innerHTML = '<option value="">加载失败：' + escapeHtml(err.message || '') + '</option>';
+    });
+}
+
 function confirmAction() {
     const extraInput = document.getElementById('extraInput');
     const comment = extraInput ? extraInput.value.trim() : '';
@@ -339,6 +377,15 @@ function confirmAction() {
     if ((currentAction === 'reject' || currentAction === 'short' || currentAction === 'reject_return') && !comment) {
         showToast('error', __('action.required'));
         return;
+    }
+    let reasonCode = '';
+    if (currentAction === 'complete_prep' && isSpecialType(currentRequestType)) {
+        var sel = document.getElementById('actionReasonCode');
+        reasonCode = sel ? sel.value : '';
+        if (!reasonCode) {
+            showToast('error', '请选择 Reason Code');
+            return;
+        }
     }
 
     actionModal.hide();
@@ -350,6 +397,7 @@ function confirmAction() {
         'start_prep': '/api/requests/' + currentRequestId + '/start-prep',
         'complete_prep': '/api/requests/' + currentRequestId + '/complete-prep',
         'back_to_prepping': '/api/requests/' + currentRequestId + '/back-to-prepping',
+        'cancel_prep': '/api/requests/' + currentRequestId + '/cancel-prep',
         'short': '/api/requests/' + currentRequestId + '/short',
         'sign': '/api/requests/' + currentRequestId + '/sign',
         'confirm_return': '/api/returns/' + currentRequestId + '/confirm',
@@ -360,7 +408,8 @@ function confirmAction() {
         'approve': {comment: comment},
         'reject': {comment: comment},
         'short': {short_reason: comment},
-        'reject_return': {reason: comment}
+        'reject_return': {reason: comment},
+        'complete_prep': reasonCode ? {reason_code: reasonCode} : {}
     };
 
     apiPost(urlMap[currentAction], dataMap[currentAction] || {}, function (resp) {
@@ -415,6 +464,8 @@ function renderDetail(req, logs) {
     setText('detailShortReason', req.short_reason || '-');
     setText('detailShortTime', req.short_time || '-');
     setText('detailRemark', req.remark || '-');
+    setText('detailRequestType', requestTypeLabel(req.request_type));
+    setText('detailReasonCode', req.reason_code ? (req.reason_code + (req.reason_desc ? ' - ' + req.reason_desc : '')) : '-');
 
     const signInfo = req.signer ? req.signer + ' / ' + (req.sign_time || '-') : '-';
     setText('detailSignInfo', signInfo);
@@ -488,6 +539,9 @@ function renderActions(req) {
         if (status === 'ready_pickup') {
             actions.push({label: __('action.back_to_prepping'), class: 'btn-outline-warning', action: 'back_to_prepping'});
         }
+        if (isSpecialType(req.request_type) && status === 'completed') {
+            actions.push({label: __('action.cancel_prep') || '取消备料', class: 'btn-outline-danger', action: 'cancel_prep'});
+        }
     }
 
     if ((role === 'requester' || role === 'warehouse' || role === 'admin') &&
@@ -542,7 +596,7 @@ function renderActions(req) {
             };
         } else {
             btn.onclick = function () {
-                doAction(req.id, act.action);
+                doAction(req.id, act.action, req.request_type || '');
             };
         }
         buttons.appendChild(btn);
@@ -567,7 +621,10 @@ function renderLogs(logs) {
         'BACK_TO_PREPPING': '待取料退回备料中',
         'SHORT': '缺料登记',
         'SIGN': '签字确认',
-        'ASSIGN_WORKER': '指定备料员'
+        'ASSIGN_WORKER': '指定备料员',
+        'CANCEL_PREP': '取消备料',
+        'SUBMIT_SPECIAL': '提交特殊领用申请',
+        'SUBMIT_SPECIAL_RETURN': '提交特殊领用退库申请'
     };
 
     container.innerHTML = '';
@@ -615,7 +672,7 @@ function renderPendingTable(resp) {
     userRole = userRole || '';
 
     if (resp.data.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted">暂无数据</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="11" class="text-center text-muted">暂无数据</td></tr>';
         pagination.classList.add('d-none');
         return;
     }
@@ -639,6 +696,7 @@ function renderPendingTable(resp) {
         html += `
             <td><strong>${escapeHtml(primaryJobOrder)}</strong></td>
             <td><span class="badge bg-secondary">${itemCount} 项</span></td>
+            <td><span class="badge ${isSpecialType(row.request_type) ? 'bg-warning text-dark' : 'bg-light text-dark border'}">${requestTypeLabel(row.request_type)}</span></td>
             <td>${escapeHtml(row.requester)}</td>
             <td><span class="badge ${statusColors[row.status] || 'bg-secondary'}">${__('status.' + row.status) || row.status_label}</span></td>
             <td>${row.request_time || '-'}</td>
@@ -711,6 +769,8 @@ function renderHistoryTable(resp) {
             <td><span class="badge bg-secondary">${itemCount} 项</span></td>
             <td>${escapeHtml(row.requester)}</td>
             <td><span class="badge ${statusColors[row.status] || 'bg-secondary'}">${__('status.' + row.status) || row.status_label}</span></td>
+            <td><span class="badge ${isSpecialType(row.request_type) ? 'bg-warning text-dark' : 'bg-light text-dark border'}">${requestTypeLabel(row.request_type)}</span></td>
+            <td>${row.reason_code ? escapeHtml(row.reason_code + (row.reason_desc ? ' - ' + row.reason_desc : '')) : '-'}</td>
             <td>${escapeHtml(row.supervisor || '-')}</td>
             <td>${row.request_time || '-'}</td>
             <td><a href="/request/${row.id}" class="btn btn-sm btn-outline-primary">详情</a></td>

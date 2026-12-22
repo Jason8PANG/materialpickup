@@ -45,7 +45,17 @@ logger = logging.getLogger(__name__)
 
 API_QTY_MOVE = 'sl-qty-move'
 API_JOB_ISSUE = 'sl-job-issue'   # 明细带工单号时按工单发料提交
+API_MISC_ISSUE = 'sl-misc-issue'      # 杂项发出（特殊领用备料完成）
+API_MISC_RECEIPT = 'sl-misc-receipt'  # 杂项收入（特殊退库备料完成）
+MISC_APIS = (API_MISC_ISSUE, API_MISC_RECEIPT)
 MAX_DOC_LEN = 12   # documentnumber 列 VARCHAR(12)，接口硬限制
+
+# 取消备料撤回未提交杂项交易时写入的说明
+CANCEL_PREP_MESSAGE = '取消备料，撤回未提交的杂项交易'
+
+
+class CsiAlreadyPostedError(Exception):
+    """已过账（SUCCESS / is_sync=1）的交易不允许撤回。"""
 
 # 尚未过账（同步器仍会扫描）的中间态：回到备料时须作废，避免退回后仍继续过账
 INFLIGHT_STATUS = ('PENDING', 'QUEUED', 'SUBMITTING')
@@ -657,3 +667,204 @@ def enqueue_split_qty_move(cursor, split_id, coil, split_qty, to_location,
                 split_id, coil_id, documentnumber, from_loc, to_loc,
                 split_qty, coil.get('unit'))
     return csi_row_id
+
+
+# ====================================================================== #
+#  特殊领用 / 特殊退库：杂项发出（sl-misc-issue）/ 杂项收入（sl-misc-receipt）
+# ====================================================================== #
+def _collect_misc_rows(cursor, request_id):
+    """特殊单按「批次」拆行（不做卷标强制录入，A/B 料无批次时回退卷标）。
+
+    返回 [{item_id, item, lot, quantity, um, loc, lot_id, coil_id}]。
+    """
+    cursor.execute(
+        "SELECT id, part_number, unit FROM kr_request_item WHERE request_id = %s ORDER BY id",
+        (request_id,)
+    )
+    rows = []
+    for item in cursor.fetchall() or []:
+        cursor.execute(
+            "SELECT id, lot_no, qty, loc FROM kr_request_item_lot "
+            "WHERE request_id = %s AND item_id = %s ORDER BY id",
+            (request_id, item['id'])
+        )
+        lots = cursor.fetchall() or []
+        if lots:
+            for lot in lots:
+                lot_no = (lot.get('lot_no') or '').strip()
+                if not lot_no:
+                    continue
+                rows.append({
+                    'item_id': item['id'],
+                    'item': item.get('part_number'),
+                    'lot': lot_no,
+                    'quantity': lot.get('qty'),
+                    'um': item.get('unit'),
+                    'loc': (lot.get('loc') or '').strip() or None,
+                    'lot_id': lot.get('id'),
+                    'coil_id': None,
+                })
+            continue
+        if _is_ab_part(item.get('part_number')):
+            cursor.execute(
+                "SELECT coil_id, lot_no, coil_length, unit, loc FROM kr_wire_coil "
+                "WHERE request_id = %s AND item_id = %s AND is_deleted = 0 ORDER BY id",
+                (request_id, item['id'])
+            )
+            for coil in cursor.fetchall() or []:
+                lot_no = (coil.get('lot_no') or '').strip()
+                if not lot_no:
+                    continue
+                rows.append({
+                    'item_id': item['id'],
+                    'item': item.get('part_number'),
+                    'lot': lot_no,
+                    'quantity': coil.get('coil_length'),
+                    'um': coil.get('unit') or item.get('unit'),
+                    'loc': (coil.get('loc') or '').strip() or None,
+                    'lot_id': None,
+                    'coil_id': coil.get('coil_id'),
+                })
+    return rows
+
+
+def enqueue_special_misc(cursor, req, reason, username, now=None):
+    """特殊领用/退库「备料完成」：按批次写入杂项收发交易（kr_csi_interface）。
+
+    字段口径（与同步器 MISC_APIS 契约一致）：
+      api_name   = 'sl-misc-issue'（special_issue）/ 'sl-misc-receipt'（special_return）
+      item/lot/quantity/um = 明细物料 / 批次号 / 批次数量 / 明细单位
+      to_location = location（批次/卷标所在库位）
+      warehouse  = Config.CSI_WAREHOUSE_MAP[站点]
+      reasoncode = kr_reason_code.code
+      account    = kr_reason_code.inventory_adjustment（必填，同步器要求）
+      unitcode1  = kr_reason_code.unit_code_1（可为空）
+      documentnumber = 复用 _document_number（MP{request_id}{seq:02d}，全单永久递增不复用）
+
+    幂等：同一 (item_id, lot) 已有生效的正向杂项行 → 跳过。
+    异常：ValueError 为业务性错误（由路由转 400 并回滚）；返回本次新写入行数。
+    """
+    from app.services.special_issue_service import SPECIAL_CSI_API
+
+    request_id = req['id']
+    request_type = str(req.get('request_type') or '').strip()
+    api_name = SPECIAL_CSI_API.get(request_type)
+    if not api_name:
+        raise ValueError(f'不支持的特殊申请类型: {request_type}')
+
+    siteref = str(req.get('siteref') or '').strip()
+    warehouse = Config.CSI_WAREHOUSE_MAP.get(siteref)
+    if not warehouse:
+        raise ValueError(f'站点 {siteref or "(空)"} 未配置 CSI 仓库映射，无法生成杂项交易')
+
+    reason = reason or {}
+    reason_code = str(reason.get('code') or '').strip()
+    account = str(reason.get('inventory_adjustment') or '').strip()
+    unitcode1 = str(reason.get('unit_code_1') or '').strip() or None
+    if not reason_code:
+        raise ValueError('请选择 Reason Code')
+    if not account:
+        raise ValueError(f'Reason Code {reason_code} 未配置科目（inventory_adjustment），无法入队')
+
+    rows = _collect_misc_rows(cursor, request_id)
+    if not rows:
+        raise ValueError('未维护批次，无法生成 CSI 杂项交易，请先在备料详情页维护批次')
+
+    # 幂等：已存在生效的正向杂项行（PENDING/QUEUED/SUBMITTING/SUCCESS）的 (item_id, lot) 跳过
+    active_ph = ','.join(['%s'] * len(ACTIVE_FORWARD_STATUS))
+    cursor.execute(
+        "SELECT item_id, lot FROM kr_csi_interface "
+        "WHERE request_id = %s AND api_name = %s "
+        f"AND status IN ({active_ph})",
+        (request_id, api_name) + ACTIVE_FORWARD_STATUS
+    )
+    existing = {(r.get('item_id'), (r.get('lot') or '').strip()) for r in (cursor.fetchall() or [])}
+
+    now = now or datetime.now()
+    seq = _next_line_seq(cursor, request_id)
+    inserted = 0
+    for row in rows:
+        key = (row['item_id'], row['lot'])
+        if key in existing:
+            continue
+        qty = row.get('quantity')
+        try:
+            qty = float(qty) if qty is not None else 0.0
+        except (TypeError, ValueError):
+            qty = 0.0
+        if qty <= 0:
+            raise ValueError(f"物料 {row['item']} 批次 {row['lot']} 数量无效（{row.get('quantity')}）")
+        loc = (row.get('loc') or '').strip()
+        if not loc:
+            raise ValueError(f"物料 {row['item']} 批次 {row['lot']} 缺少库位，请先在备料详情页维护批次库位")
+
+        seq += 1
+        documentnumber = _document_number(request_id, seq)
+        if len(documentnumber) > MAX_DOC_LEN:
+            raise ValueError(
+                f'CSI 单据号 {documentnumber} 长度 {len(documentnumber)} 位，'
+                f'超过接口上限 {MAX_DOC_LEN} 位（request_id={request_id}）'
+            )
+        traceid = f'SP{request_id}-{seq:02d}-{uuid.uuid4().hex[:12]}'
+        cursor.execute(
+            "INSERT INTO kr_csi_interface "
+            "(request_id, item_id, coil_id, lot_id, api_name, siteRef, item, lot, quantity, um, job, "
+            " warehouse, from_location, to_location, reasoncode, account, unitcode1, unitcode2, "
+            " documentnumber, line_seq, direction, is_sync, status, retry_count, traceid, "
+            " createdate, createby) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, "
+            " %s, NULL, %s, %s, %s, %s, NULL, "
+            " %s, %s, 'F', 0, 'PENDING', 0, %s, "
+            " %s, %s)",
+            (
+                request_id, row['item_id'], row.get('coil_id'), row.get('lot_id'),
+                api_name, int(siteref), row['item'], row['lot'], _num(qty), row.get('um'),
+                warehouse, loc, reason_code, account, unitcode1,
+                documentnumber, seq, traceid, now, username,
+            )
+        )
+        existing.add(key)
+        inserted += 1
+
+    logger.info('特殊备料完成：写入 %s 杂项交易 %s 行（request_id=%s, reasoncode=%s, account=%s, 跳过已存在 %s 行）',
+                api_name, inserted, request_id, reason_code, account, len(rows) - inserted)
+    return inserted
+
+
+def cancel_special_misc(cursor, req, username, now=None):
+    """特殊单「取消备料」：撤回该单尚未提交的杂项交易（CANCELLED，不硬删留痕）。
+
+    - 已过账（is_sync=1 或 status 为 SUCCESS/REVERSED）→ 抛 CsiAlreadyPostedError，
+      由路由返回明确错误（不修改任何记录）；
+    - 未过账（is_sync=0 且 status 为 PENDING/QUEUED/SUBMITTING）→ 置 CANCELLED / is_sync=2，
+      同步器不再捞取；
+    - 幂等：无未过账行时返回 0，不报错。
+    返回本次作废行数。
+    """
+    request_id = req['id']
+    now = now or datetime.now()
+    cursor.execute(
+        "SELECT id, status, is_sync FROM kr_csi_interface "
+        "WHERE request_id = %s AND api_name IN (%s, %s) ORDER BY id",
+        (request_id, API_MISC_ISSUE, API_MISC_RECEIPT)
+    )
+    rows = cursor.fetchall() or []
+    if not rows:
+        return 0
+
+    posted = [r for r in rows
+              if str(r.get('status') or '').upper() in ('SUCCESS', 'REVERSED') or r.get('is_sync') == 1]
+    if posted:
+        raise CsiAlreadyPostedError('已过账无法撤回，请联系仓库/财务走反向单据')
+
+    inflight_status = ('PENDING', 'QUEUED', 'SUBMITTING')
+    ph = ','.join(['%s'] * len(inflight_status))
+    cursor.execute(
+        "UPDATE kr_csi_interface SET status = 'CANCELLED', is_sync = 2, errormessage = %s, "
+        "last_poll_at = NULL, updatedate = %s, updateby = %s "
+        f"WHERE request_id = %s AND api_name IN (%s, %s) AND is_sync = 0 AND status IN ({ph})",
+        (CANCEL_PREP_MESSAGE, now, username, request_id, API_MISC_ISSUE, API_MISC_RECEIPT) + inflight_status
+    )
+    cancelled = cursor.rowcount or 0
+    logger.info('取消备料：作废未过账杂项交易 %s 行（request_id=%s）', cancelled, request_id)
+    return cancelled

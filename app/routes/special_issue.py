@@ -13,7 +13,8 @@ from flask import Blueprint, request, jsonify, session
 from app.models import get_db_connection
 from app.utils.normalize import norm_part
 from app.services.special_issue_service import (
-    REQUEST_TYPE_SPECIAL, APPROVAL_ROLES, resolve_approvers, generate_approval_token,
+    REQUEST_TYPE_SPECIAL, REQUEST_TYPE_SPECIAL_RETURN, APPROVAL_ROLES,
+    resolve_approvers, generate_approval_token,
 )
 from app.services.email_service import send_special_approval_email
 
@@ -74,15 +75,37 @@ def list_special_reasons_for_form():
 
 
 # ============================================================
-#  创建特殊领用申请 → 3 级并行审批（邮件令牌）
+#  Reason Code 下拉（仓库备料完成弹窗用，只列 enabled=1）
 # ============================================================
-@special_bp.route('/api/requests/special', methods=['POST'])
-def create_special_request():
+@special_bp.route('/api/reason-codes', methods=['GET'])
+def list_reason_codes_for_prep():
+    user = session.get('user')
+    if not user:
+        return jsonify({'success': False, 'message': '未登录'}), 401
+    with get_db_connection() as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT id, code, description, inventory_adjustment, unit_code_1 "
+            "FROM kr_reason_code WHERE enabled = 1 ORDER BY sort_no, code"
+        )
+        rows = cursor.fetchall() or []
+        cursor.close()
+    return jsonify({'success': True, 'data': rows})
+
+
+# ============================================================
+#  创建特殊领用 / 特殊退库申请 → 3 级并行审批（邮件令牌）
+# ============================================================
+def _create_special_request_impl(request_type):
     user = session.get('user')
     if not user:
         return jsonify({'success': False, 'message': '未登录'}), 401
     if user.get('role') not in ('requester', 'admin'):
         return jsonify({'success': False, 'message': '权限不足'}), 403
+
+    is_return = request_type == REQUEST_TYPE_SPECIAL_RETURN
+    reason_label = '退库原因' if is_return else '领用原因'
+    type_label = '特殊领用物料退库申请' if is_return else '特殊领用物料申请'
 
     data = request.get_json(silent=True) or {}
     items = data.get('items')
@@ -107,7 +130,7 @@ def create_special_request():
         qty = round(qty, 4)
         reason_code = str(it.get('reason_code') or '').strip()
         if not reason_code:
-            return jsonify({'success': False, 'message': f'第{i + 1}行请选择领用原因'}), 400
+            return jsonify({'success': False, 'message': f'第{i + 1}行请选择{reason_label}'}), 400
         price = _to_float(it.get('price'))
         stock_qty = _to_float(it.get('stock_qty'))
         stock_loc = str(it.get('stock_loc') or '').strip()[:128] or None
@@ -138,7 +161,7 @@ def create_special_request():
         with get_db_connection() as db:
             cursor = db.cursor()
 
-            # 领用原因合法性 + 名称
+            # 原因合法性 + 名称
             cursor.execute("SELECT code, name_zh, enabled FROM kr_special_reason")
             reason_map = {r['code']: r for r in (cursor.fetchall() or [])}
             for i, it in enumerate(clean_items):
@@ -147,7 +170,7 @@ def create_special_request():
                     cursor.close()
                     return jsonify({
                         'success': False,
-                        'message': f"第{i + 1}行领用原因无效: {it['reason_code']}",
+                        'message': f"第{i + 1}行{reason_label}无效: {it['reason_code']}",
                     }), 400
                 it['reason_name'] = r['name_zh']
 
@@ -155,7 +178,7 @@ def create_special_request():
                 "INSERT INTO kr_material_request "
                 "(siteref, request_type, is_urgent, requester, request_time, status, remark) "
                 "VALUES (%s, %s, %s, %s, %s, 'pending_approval', %s)",
-                (siteref, REQUEST_TYPE_SPECIAL, is_urgent, user['username'], now, remark)
+                (siteref, request_type, is_urgent, user['username'], now, remark)
             )
             request_id = cursor.lastrowid
 
@@ -170,6 +193,30 @@ def create_special_request():
                     for it in clean_items
                 ]
             )
+
+            # 2.1 自动获取物料单位（CSI）写入 kr_request_item.unit，备料入队时作为 um
+            try:
+                from app.routes.coil import _get_unit_cached
+                from concurrent.futures import ThreadPoolExecutor
+                unique_parts = list(dict.fromkeys(it['part_number'] for it in clean_items))
+                unit_map = {}
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = {pool.submit(_get_unit_cached, siteref, p): p for p in unique_parts}
+                    for fut in futures:
+                        try:
+                            unit_map[futures[fut]] = fut.result() or None
+                        except Exception:
+                            pass
+                for p, u in unit_map.items():
+                    if u:
+                        cursor.execute(
+                            "UPDATE kr_request_item SET unit = %s WHERE request_id = %s "
+                            "AND part_number = %s AND (unit IS NULL OR unit = '')",
+                            (u, request_id, p)
+                        )
+            except Exception as e:
+                # 单位获取失败不阻断申请创建
+                print(f"[SPECIAL] 发起时获取单位失败: {e}")
 
             for a in resolved:
                 a['token'] = generate_approval_token()
@@ -188,9 +235,10 @@ def create_special_request():
             cursor.execute(
                 "INSERT INTO kr_operation_log "
                 "(request_id, operator, action, detail, ip_address, created_at) "
-                "VALUES (%s, %s, 'SUBMIT_SPECIAL', %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s)",
                 (request_id, user['username'],
-                 f"提交特殊领用物料申请: {summary}；审批人: "
+                 'SUBMIT_SPECIAL_RETURN' if is_return else 'SUBMIT_SPECIAL',
+                 f"提交{type_label}: {summary}；审批人: "
                  + '、'.join(f"{a['role_name']}={a['approver_name']}" for a in resolved),
                  request.remote_addr, now)
             )
@@ -207,6 +255,7 @@ def create_special_request():
         'request_time': now.strftime('%Y-%m-%d %H:%M:%S'),
         'siteref': siteref,
         'remark': remark,
+        'request_type': request_type,
         'items': clean_items,
         'total_amount': total_amount,
     }
@@ -224,9 +273,20 @@ def create_special_request():
         'success': True,
         'id': request_id,
         'request_id': request_id,
+        'request_type': request_type,
         'mail_sent': mail_sent,
-        'message': f'特殊领用申请已提交（待审批），已通知审批人：{names}',
+        'message': f'{type_label}已提交（待审批），已通知审批人：{names}',
     })
+
+
+@special_bp.route('/api/requests/special', methods=['POST'])
+def create_special_request():
+    return _create_special_request_impl(REQUEST_TYPE_SPECIAL)
+
+
+@special_bp.route('/api/requests/special-return', methods=['POST'])
+def create_special_return_request():
+    return _create_special_request_impl(REQUEST_TYPE_SPECIAL_RETURN)
 
 
 # ============================================================

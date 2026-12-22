@@ -1,10 +1,11 @@
 {% extends "base.html" %}
-{% block title %}特殊领用物料申请 - 物料领取看板{% endblock %}
+{% set is_return = (special_mode | default('issue')) == 'return' %}
+{% block title %}{{ '特殊领用物料退库申请' if is_return else '特殊领用物料申请' }} - 物料领取看板{% endblock %}
 {% block content %}
 <div class="card shadow-sm">
     <div class="card-header bg-white py-3">
-        <h5 class="mb-0"><i class="fas fa-star me-2 text-warning"></i>特殊领用物料申请</h5>
-        <small class="text-muted">需 <strong>制造主管、计划员、成本会计</strong> 3 级并行审批（任意顺序，全部同意后进入仓库备料）；提交后系统向 3 位审批人发送邮件审批链接。</small>
+        <h5 class="mb-0"><i class="fas fa-star me-2 text-warning"></i>{{ '特殊领用物料退库申请' if is_return else '特殊领用物料申请' }}</h5>
+        <small class="text-muted">{{ '物料退库：需 ' if is_return else '需 ' }}<strong>制造主管、计划员、成本会计</strong> 3 级并行审批（任意顺序，全部同意后进入仓库备料，备料完成入队 {{ "sl-misc-receipt（杂项收入）" if is_return else "sl-misc-issue（杂项发出）" }}）；提交后系统向 3 位审批人发送邮件审批链接。</small>
     </div>
     <div class="card-body">
         <form id="specialRequestForm" autocomplete="off">
@@ -22,7 +23,7 @@
             <div class="row g-3 mb-3">
                 <div class="col-md-8">
                     <label class="form-label fw-bold" data-i18n="detail.remark">备注</label>
-                    <textarea class="form-control" id="remark" rows="2" placeholder="备注说明（可选）；领用原因为「其他」时请在此写明具体原因"></textarea>
+                    <textarea class="form-control" id="remark" rows="2" placeholder="备注说明（可选）；{{ '退库' if is_return else '领用' }}原因为「其他」时请在此写明具体原因"></textarea>
                 </div>
                 <div class="col-md-4 d-flex align-items-end">
                     <div class="form-check">
@@ -45,7 +46,7 @@
                             <th style="width:110px"><span data-i18n="form.total_amount">总金额</span></th>
                             <th style="width:100px"><span data-i18n="form.stock_qty">库存量</span></th>
                             <th style="min-width:140px"><span data-i18n="form.stock_loc">库存位置</span></th>
-                            <th style="min-width:150px">领用原因 <span class="text-danger">*</span></th>
+                            <th style="min-width:150px">{{ '退库原因' if is_return else '领用原因' }} <span class="text-danger">*</span></th>
                             <th style="width:50px"></th>
                         </tr>
                     </thead>
@@ -65,7 +66,7 @@
             <div class="text-end mt-4">
                 <a href="/kanban" class="btn btn-outline-secondary me-2" data-i18n="common.cancel">取消</a>
                 <button type="button" class="btn btn-warning fw-bold" id="submitBtn" onclick="submitSpecialRequest()">
-                    <i class="fas fa-paper-plane me-1"></i>提交申请（进入 3 级并行审批）
+                    <i class="fas fa-paper-plane me-1"></i>提交{{ '退库' if is_return else '领用' }}申请（进入 3 级并行审批）
                 </button>
             </div>
         </form>
@@ -195,6 +196,10 @@ function selectApprover(code, idx) {
 }
 
 /* ===================== 物料明细 ===================== */
+const SPECIAL_IS_RETURN = {{ 'true' if is_return else 'false' }};
+const SPECIAL_TYPE = SPECIAL_IS_RETURN ? 'special_return' : 'special_issue';
+const SPECIAL_REASON_LABEL = SPECIAL_IS_RETURN ? '退库原因' : '领用原因';
+const SPECIAL_SUBMIT_URL = SPECIAL_IS_RETURN ? '/api/requests/special-return' : '/api/requests/special';
 let reasonsCache = [];
 let rowIdx = 0;
 let stockLoadTimers = {};
@@ -204,13 +209,13 @@ function loadReasons(cb) {
         reasonsCache = resp.data || [];
         if (cb) cb();
     }, function (err) {
-        showToast('error', '领用原因加载失败: ' + (err.message || ''));
+        showToast('error', SPECIAL_REASON_LABEL + '加载失败: ' + (err.message || ''));
         if (cb) cb();
     });
 }
 
 function reasonOptionsHtml(selected) {
-    let html = '<option value="">请选择领用原因</option>';
+    let html = '<option value="">请选择' + SPECIAL_REASON_LABEL + '</option>';
     reasonsCache.forEach(function (r) {
         html += '<option value="' + escapeHtml(r.code) + '"' + (r.code === selected ? ' selected' : '') + '>' +
             escapeHtml(r.name_zh) + (r.name_en ? ' / ' + escapeHtml(r.name_en) : '') + '</option>';
@@ -355,7 +360,7 @@ function submitSpecialRequest() {
         const reasonCode = document.getElementById('reason_code_' + idx).value;
         if (!pn) { showToast('error', '第 ' + rowNo + ' 行请填写 Part Number'); return; }
         if (!qtyRaw || isNaN(qty) || qty <= 0) { showToast('error', '第 ' + rowNo + ' 行数量必须大于 0'); return; }
-        if (!reasonCode) { showToast('error', '第 ' + rowNo + ' 行请选择领用原因'); return; }
+        if (!reasonCode) { showToast('error', '第 ' + rowNo + ' 行请选择' + SPECIAL_REASON_LABEL); return; }
         const priceVal = (document.getElementById('price_' + idx).value || '').trim();
         const stockQtyVal = (document.getElementById('stock_qty_' + idx).value || '').trim();
         items.push({
@@ -387,7 +392,7 @@ function submitSpecialRequest() {
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>提交中...';
 
-    apiPost('/api/requests/special', {
+    apiPost(SPECIAL_SUBMIT_URL, {
         items: items,
         approvers: approvers,
         remark: remark,
@@ -398,7 +403,7 @@ function submitSpecialRequest() {
     }, function (err) {
         showToast('error', err.message || '提交失败');
         btn.disabled = false;
-        btn.innerHTML = '<i class="fas fa-paper-plane me-1"></i>提交申请（进入 3 级并行审批）';
+        btn.innerHTML = '<i class="fas fa-paper-plane me-1"></i>提交' + (SPECIAL_IS_RETURN ? '退库' : '领用') + '申请（进入 3 级并行审批）';
     });
 }
 

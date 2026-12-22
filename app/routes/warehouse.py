@@ -3,8 +3,13 @@ import logging
 from flask import Blueprint, request, jsonify, session
 from datetime import datetime
 from app.models import get_db_connection, get_site_filter
-from app.services.csi_interface import enqueue_qty_move, enqueue_reverse_qty_move
+from app.services.csi_interface import (
+    enqueue_qty_move, enqueue_reverse_qty_move, enqueue_special_misc,
+    cancel_special_misc, CsiAlreadyPostedError,
+)
 from app.services.csi_service import CSIClient
+from app.services.email_service import send_special_prep_email
+from app.services.special_issue_service import is_special_type, SPECIAL_CSI_API
 from app.utils import WhereBuilder, is_en
 
 warehouse_bp = Blueprint('warehouse', __name__)
@@ -237,7 +242,63 @@ def complete_prep(request_id):
             return jsonify({'success': False, 'message': lot_error}), 400
 
         now = datetime.now()
-        # 写入 CSI 库位转移接口表：与状态更新同事务，失败整体回滚
+        request_type = (req.get('request_type') or '').strip()
+
+        # ---- 特殊领用 / 特殊退库：选 Reason Code → 入队 sl-misc-issue / sl-misc-receipt ----
+        if is_special_type(request_type):
+            data = request.get_json(silent=True) or {}
+            reason_code = str(data.get('reason_code') or '').strip()
+            if not reason_code:
+                cursor.close()
+                return jsonify({'success': False, 'message': '请选择 Reason Code'}), 400
+            cursor.execute(
+                "SELECT code, description, inventory_adjustment, unit_code_1 "
+                "FROM kr_reason_code WHERE code = %s AND enabled = 1",
+                (reason_code,)
+            )
+            reason = cursor.fetchone()
+            if not reason:
+                cursor.close()
+                return jsonify({'success': False, 'message': f'Reason Code 无效或已停用: {reason_code}'}), 400
+
+            try:
+                inserted = enqueue_special_misc(cursor, req, reason, user['username'], now)
+            except ValueError as e:
+                db.rollback()
+                cursor.close()
+                return jsonify({'success': False, 'message': str(e)}), 400
+            except Exception:
+                db.rollback()
+                cursor.close()
+                logger.exception('完成备料：写入 CSI 杂项接口失败 request_id=%s', request_id)
+                return jsonify({'success': False, 'message': '写入 CSI 杂项接口失败，备料未完成'}), 500
+
+            api_name = SPECIAL_CSI_API.get(request_type)
+            cursor.execute(
+                "UPDATE kr_material_request SET status = 'completed', reason_code = %s, "
+                "warehouse_operator = COALESCE(warehouse_operator, %s) WHERE id = %s",
+                (reason['code'], user['username'], request_id)
+            )
+            add_log(
+                cursor, request_id, user['username'], 'COMPLETE_PREP',
+                f"完成备料（入队 {api_name} {inserted} 行，Reason Code {reason['code']} - "
+                f"{reason.get('description') or ''}）",
+                request.remote_addr
+            )
+            db.commit()
+            cursor.close()
+
+            # 邮件通知申请人：料已备好（失败不影响已完成单据）
+            _notify_special_applicant(req, 'prepared', reason=reason, operator=user['username'])
+            return jsonify({
+                'success': True,
+                'message': f"备料完成，已入队 {api_name}（{inserted} 行），Reason Code: {reason['code']}",
+                'csi_rows': inserted,
+                'reason_code': reason['code'],
+                'api_name': api_name,
+            })
+
+        # ---- 普通 / 最小包装 / 退料：写入 qty-move / job-issue，与状态更新同事务，失败整体回滚 ----
         try:
             enqueue_qty_move(cursor, req, user['username'], now)
         except Exception:
@@ -257,6 +318,152 @@ def complete_prep(request_id):
         cursor.close()
 
     return jsonify({'success': True, 'message': '备料完成'})
+
+
+def _notify_special_applicant(req, stage, reason=None, operator=None):
+    """特殊领用/退库：邮件通知申请人（stage='prepared' 已备好 / 'withdrawn' 已撤回）。
+
+    收件人邮箱取 kr_role_mapping.email（申请人账号）；查不到/发送失败只记日志不阻断主流程。
+    """
+    try:
+        info = {
+            'request_id': req.get('id'),
+            'requester': req.get('requester') or '',
+            'siteref': req.get('siteref') or '',
+            'request_type': req.get('request_type') or '',
+            'operator': operator or '',
+            'remark': req.get('remark') or '',
+            'reason_code': (reason or {}).get('code') or req.get('reason_code') or '',
+            'reason_desc': (reason or {}).get('description') or '',
+            'items': [],
+            'requester_email': '',
+        }
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                "SELECT email FROM kr_role_mapping WHERE domain_account = %s "
+                "ORDER BY is_active DESC, id ASC LIMIT 1",
+                (info['requester'],)
+            )
+            row = cur.fetchone()
+            info['requester_email'] = str((row or {}).get('email') or '').strip()
+            cur.execute(
+                "SELECT part_number, quantity, reason_code FROM kr_request_item "
+                "WHERE request_id = %s ORDER BY id",
+                (req.get('id'),)
+            )
+            items = cur.fetchall() or []
+            codes = sorted({(it.get('reason_code') or '').strip() for it in items if it.get('reason_code')})
+            name_map = {}
+            if codes:
+                ph = ','.join(['%s'] * len(codes))
+                cur.execute(
+                    f"SELECT code, name_zh FROM kr_special_reason WHERE code IN ({ph})", codes
+                )
+                name_map = {r['code']: r['name_zh'] for r in (cur.fetchall() or [])}
+            info['items'] = [
+                {
+                    'part_number': it.get('part_number'),
+                    'quantity': it.get('quantity'),
+                    'reason_name': name_map.get(it.get('reason_code'), it.get('reason_code') or ''),
+                }
+                for it in items
+            ]
+            if not info['reason_desc'] and info['reason_code']:
+                cur.execute(
+                    "SELECT description FROM kr_reason_code WHERE code = %s",
+                    (info['reason_code'],)
+                )
+                rr = cur.fetchone()
+                info['reason_desc'] = str((rr or {}).get('description') or '')
+            cur.close()
+        if not info['requester_email']:
+            logger.warning('特殊备料通知：申请人 %s 无邮箱，跳过邮件 request_id=%s',
+                           info['requester'], req.get('id'))
+            return False
+        return send_special_prep_email(info, stage=stage)
+    except Exception as e:  # noqa: BLE001 - 通知失败不影响主流程
+        logger.warning('特殊备料通知邮件发送失败 request_id=%s: %s', req.get('id'), e)
+        return False
+
+
+@warehouse_bp.route('/api/requests/<int:request_id>/cancel-prep', methods=['POST'])
+def cancel_prep(request_id):
+    """取消备料（特殊领用/退库）：撤回未提交的杂项交易并回退到备料中 + 邮件通知申请人。
+
+    - 已生成但未提交（PENDING/QUEUED/SUBMITTING）→ 置 CANCELLED（is_sync=2，不硬删留痕）；
+    - 已过账（SUCCESS / is_sync=1）→ 400 明确错误「已过账无法撤回，请联系仓库/财务走反向单据」；
+    - 主单状态回退为 prepping（与「回到备料」一致），清空 reason_code；
+    - 幂等：重复取消返回成功且不重复发邮件。
+    """
+    user, err_resp, err_code = check_warehouse_or_admin()
+    if err_resp:
+        return err_resp, err_code
+
+    with get_db_connection() as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT * FROM kr_material_request WHERE id = %s AND is_deleted = 0",
+            (request_id,)
+        )
+        req = cursor.fetchone()
+        if not req:
+            cursor.close()
+            return jsonify({'success': False, 'message': '单据不存在'}), 404
+
+        err = validate_site_match(req, user)
+        if err:
+            cursor.close()
+            return err
+
+        if not is_special_type(req.get('request_type')):
+            cursor.close()
+            return jsonify({'success': False, 'message': '仅特殊领用/退库申请支持取消备料'}), 400
+
+        if req['status'] not in ('completed', 'prepping', 'ready_pickup', 'short'):
+            cursor.close()
+            return jsonify({'success': False, 'message': '当前状态不允许取消备料'}), 400
+
+        now = datetime.now()
+        try:
+            cancelled = cancel_special_misc(cursor, req, user['username'], now)
+        except CsiAlreadyPostedError as e:
+            db.rollback()
+            cursor.close()
+            return jsonify({'success': False, 'message': str(e)}), 400
+        except Exception:
+            db.rollback()
+            cursor.close()
+            logger.exception('取消备料：撤回 CSI 杂项交易失败 request_id=%s', request_id)
+            return jsonify({'success': False, 'message': '撤回 CSI 交易失败，请稍后重试'}), 500
+
+        # 幂等：已在备料中且无可撤回行 → 不重复改状态、不重复发邮件
+        if req['status'] == 'prepping' and cancelled == 0:
+            cursor.close()
+            return jsonify({
+                'success': True, 'idempotent': True, 'cancelled': 0,
+                'message': '备料已取消（无需重复操作）',
+            })
+
+        old_reason = req.get('reason_code') or None
+        cursor.execute(
+            "UPDATE kr_material_request SET status = 'prepping', reason_code = NULL WHERE id = %s",
+            (request_id,)
+        )
+        add_log(
+            cursor, request_id, user['username'], 'CANCEL_PREP',
+            f"取消备料（撤回未提交 CSI 杂项交易 {cancelled} 行），状态回退为备料中",
+            request.remote_addr
+        )
+        db.commit()
+        cursor.close()
+
+    _notify_special_applicant(req, 'withdrawn', reason={'code': old_reason} if old_reason else None,
+                              operator=user['username'])
+    return jsonify({
+        'success': True, 'cancelled': cancelled,
+        'message': f"已取消备料（撤回未提交 CSI 交易 {cancelled} 行），状态回退为备料中，已通知申请人",
+    })
 
 
 @warehouse_bp.route('/api/requests/<int:request_id>/restore-from-short', methods=['POST'])

@@ -48,6 +48,8 @@ PAGES = [
      'default_roles': _REQ_ADMIN},
     {'key': 'request_special', 'path': '/request/special/new', 'name': '特殊领用物料申请', 'group': '新建',
      'default_roles': _REQ_ADMIN},
+    {'key': 'request_special_return', 'path': '/request/special-return/new', 'name': '特殊领用退库申请', 'group': '新建',
+     'default_roles': _REQ_ADMIN},
     {'key': 'return_new', 'path': '/return/new', 'name': '新建退料申请', 'group': '新建',
      'default_roles': _REQ_ADMIN},
     {'key': 'wire_count', 'path': '/wire/count', 'name': '线材库存盘点', 'group': '新建',

@@ -62,7 +62,7 @@
                                     <th class="text-end">数量</th>
                                     <th class="text-end">单价</th>
                                     <th class="text-end">总金额</th>
-                                    <th>领用原因</th>
+                                    <th>领用原因 / 退库原因</th>
                                 </tr>
                             </thead>
                             <tbody id="aitemsBody">
@@ -140,7 +140,7 @@
                 const req = resp.request;
                 const appr = req.approval || null;
 
-                document.getElementById('approvalTitle').textContent = appr ? '特殊领用物料审批' : '领料审批';
+                document.getElementById('approvalTitle').textContent = appr ? (req.request_type === 'special_return' ? '特殊领用物料退库审批' : '特殊领用物料审批') : '领料审批';
                 document.getElementById('arequestId').textContent = req.id;
                 document.getElementById('arequester').textContent = req.requester;
                 document.getElementById('arequestTime').textContent = req.request_time || '-';

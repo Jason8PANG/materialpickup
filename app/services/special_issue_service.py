@@ -14,11 +14,49 @@ APPROVAL_ROLES = [
 APPROVAL_ROLE_NAMES = dict(APPROVAL_ROLES)
 
 REQUEST_TYPE_SPECIAL = 'special_issue'
+REQUEST_TYPE_SPECIAL_RETURN = 'special_return'
+SPECIAL_TYPES = (REQUEST_TYPE_SPECIAL, REQUEST_TYPE_SPECIAL_RETURN)
+
+# 特殊类型 → 备料完成入队的 CSI 接口名
+SPECIAL_CSI_API = {
+    REQUEST_TYPE_SPECIAL: 'sl-misc-issue',          # 特殊领用：杂项发出（盘亏）
+    REQUEST_TYPE_SPECIAL_RETURN: 'sl-misc-receipt',  # 特殊退库：杂项收入（盘盈）
+}
+
+# 特殊类型展示文案
+SPECIAL_TYPE_LABELS = {
+    REQUEST_TYPE_SPECIAL: '特殊领用',
+    REQUEST_TYPE_SPECIAL_RETURN: '特殊退库',
+}
+
+
+def is_special_type(request_type):
+    """是否特殊领用/特殊退库单（走杂项收发 + 3 级并行审批）"""
+    return str(request_type or '').strip() in SPECIAL_TYPES
+
+
+def special_type_label(request_type):
+    return SPECIAL_TYPE_LABELS.get(str(request_type or '').strip(), '')
 
 # 领用原因「其他」的 code（kr_special_reason 预置）
 REASON_OTHER = 'other'
 
 TOKEN_BYTES = 32          # token_urlsafe(32) → 43 字符（< VARCHAR(64)）
+
+
+def resolve_applicant_email(cursor, requester):
+    """查询申请人邮箱（kr_role_mapping.email，优先启用账号）；查不到返回 None。"""
+    username = str(requester or '').strip()
+    if not username:
+        return None
+    cursor.execute(
+        "SELECT email FROM kr_role_mapping WHERE domain_account = %s "
+        "ORDER BY is_active DESC, id ASC LIMIT 1",
+        (username,)
+    )
+    row = cursor.fetchone()
+    email = str((row or {}).get('email') or '').strip()
+    return email or None
 
 
 def generate_approval_token():

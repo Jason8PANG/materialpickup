@@ -54,7 +54,18 @@ def special_request_page():
     user = session['user']
     if user['role'] not in ('requester', 'admin'):
         return '权限不足', 403
-    return render_template('special_request_form.html')
+    return render_template('special_request_form.html', special_mode='issue')
+
+
+@pages.route('/request/special-return/new')
+def special_return_request_page():
+    """新建特殊领用物料退库申请（3 级并行审批 + 仓库杂项收入）"""
+    if not session.get('user'):
+        return redirect(url_for('pages.login_page'))
+    user = session['user']
+    if user['role'] not in ('requester', 'admin'):
+        return '权限不足', 403
+    return render_template('special_request_form.html', special_mode='return')
 
 
 @pages.route('/admin/special-reasons')
