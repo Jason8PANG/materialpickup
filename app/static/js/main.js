@@ -246,6 +246,7 @@ function renderKanban(data) {
             cardEl.innerHTML = `
                 <div class="card-header-row">
                     ${card.request_type_label === '退料' ? '<span class="badge bg-info me-1">退料</span>' : ''}
+                    ${card.request_type_label === '特殊领用' ? '<span class="badge bg-warning text-dark me-1"><i class="fas fa-star"></i> 特殊领用</span>' : ''}
                     <div class="card-job-list">${card.is_urgent ? '<span class="badge bg-danger me-1"><i class="fas fa-exclamation-triangle"></i> ' + __('kanban.urgent') + '</span>' : ''}${jobDisplay}</div>
                     <span class="card-item-badge badge bg-secondary">${itemCount} ${__('kanban.item_count')}</span>
                 </div>
@@ -438,6 +439,7 @@ function renderDetail(req, logs) {
     const statusEl = document.getElementById('detailStatus');
     const statusLabel = __('status.' + req.status) || req.status_label || req.status;
     const statusColors = {
+        'pending_approval': 'bg-primary', 'rejected': 'bg-secondary',
         'pending_prep': 'bg-warning text-dark', 'prepping': 'bg-success',
         'short': 'bg-danger', 'ready_pickup': 'bg-secondary',
         'completed': 'bg-success'

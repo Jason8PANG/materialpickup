@@ -373,6 +373,30 @@ def get_request(request_id):
                 (request_id,)
             )
             return_items = cursor.fetchall()
+
+        # 特殊领用：3 级并行审批进度（不返回 token）
+        approvals = []
+        if row.get('request_type') == 'special_issue':
+            cursor.execute(
+                "SELECT id, role_code, role_name, approver_name, ad_account, email, "
+                "status, approve_time, comment, created_at, updated_at "
+                "FROM kr_request_approval WHERE request_id = %s ORDER BY id",
+                (request_id,)
+            )
+            approvals = cursor.fetchall() or []
+
+        # 特殊领用明细：reason_code → 中文原因名
+        reason_codes = sorted({it.get('reason_code') for it in items if it.get('reason_code')})
+        if reason_codes:
+            ph = ','.join(['%s'] * len(reason_codes))
+            cursor.execute(
+                f"SELECT code, name_zh FROM kr_special_reason WHERE code IN ({ph})",
+                reason_codes
+            )
+            r_map = {r['code']: r['name_zh'] for r in (cursor.fetchall() or [])}
+            for it in items:
+                if it.get('reason_code'):
+                    it['reason_name'] = r_map.get(it['reason_code'], it['reason_code'])
         cursor.close()
 
     result = dict(row)
@@ -380,6 +404,7 @@ def get_request(request_id):
     result['items'] = items
     result['item_count'] = len(items)
     result['return_items'] = return_items
+    result['approvals'] = approvals
     # 计算总金额
     total_amount = 0
     for item in items:

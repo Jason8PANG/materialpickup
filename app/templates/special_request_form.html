@@ -1,0 +1,413 @@
+{% extends "base.html" %}
+{% block title %}特殊领用物料申请 - 物料领取看板{% endblock %}
+{% block content %}
+<div class="card shadow-sm">
+    <div class="card-header bg-white py-3">
+        <h5 class="mb-0"><i class="fas fa-star me-2 text-warning"></i>特殊领用物料申请</h5>
+        <small class="text-muted">需 <strong>制造主管、计划员、成本会计</strong> 3 级并行审批（任意顺序，全部同意后进入仓库备料）；提交后系统向 3 位审批人发送邮件审批链接。</small>
+    </div>
+    <div class="card-body">
+        <form id="specialRequestForm" autocomplete="off">
+            <!-- 审批人：3 级并行 -->
+            <div class="card border mb-3">
+                <div class="card-header bg-light py-2 fw-bold small">
+                    <i class="fas fa-user-check me-1 text-primary"></i>审批人（输入姓名后从 AD 带出账号与邮箱）
+                </div>
+                <div class="card-body py-3">
+                    <div class="row g-3" id="approversRow"></div>
+                </div>
+            </div>
+
+            <!-- 领用信息 -->
+            <div class="row g-3 mb-3">
+                <div class="col-md-8">
+                    <label class="form-label fw-bold" data-i18n="detail.remark">备注</label>
+                    <textarea class="form-control" id="remark" rows="2" placeholder="备注说明（可选）；领用原因为「其他」时请在此写明具体原因"></textarea>
+                </div>
+                <div class="col-md-4 d-flex align-items-end">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="isUrgent">
+                        <label class="form-check-label fw-bold text-danger" for="isUrgent">
+                            <i class="fas fa-exclamation-triangle me-1"></i><span data-i18n="kanban.urgent">急料</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="table-responsive">
+                <table class="table table-bordered table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th style="width:40px">#</th>
+                            <th style="min-width:180px">Part Number <span class="text-danger">*</span></th>
+                            <th style="width:110px"><span data-i18n="form.quantity">数量</span> <span class="text-danger">*</span></th>
+                            <th style="width:100px"><span data-i18n="form.price">单价</span></th>
+                            <th style="width:110px"><span data-i18n="form.total_amount">总金额</span></th>
+                            <th style="width:100px"><span data-i18n="form.stock_qty">库存量</span></th>
+                            <th style="min-width:140px"><span data-i18n="form.stock_loc">库存位置</span></th>
+                            <th style="min-width:150px">领用原因 <span class="text-danger">*</span></th>
+                            <th style="width:50px"></th>
+                        </tr>
+                    </thead>
+                    <tbody id="itemsBody"></tbody>
+                </table>
+            </div>
+
+            <div class="d-flex justify-content-between align-items-center mt-2">
+                <div>
+                    <button type="button" class="btn btn-outline-success btn-sm" onclick="addRow()">
+                        <i class="fas fa-plus me-1"></i>添加物料
+                    </button>
+                </div>
+                <span class="small text-muted" id="totalInfo">总金额: 0.00</span>
+            </div>
+
+            <div class="text-end mt-4">
+                <a href="/kanban" class="btn btn-outline-secondary me-2" data-i18n="common.cancel">取消</a>
+                <button type="button" class="btn btn-warning fw-bold" id="submitBtn" onclick="submitSpecialRequest()">
+                    <i class="fas fa-paper-plane me-1"></i>提交申请（进入 3 级并行审批）
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+/* ===================== 审批人（AD 查人） ===================== */
+const APPROVER_ROLES = [
+    {code: 'manufacturing_supervisor', name: '制造主管', icon: 'fa-industry'},
+    {code: 'planner', name: '计划员', icon: 'fa-clipboard-list'},
+    {code: 'cost_accountant', name: '成本会计', icon: 'fa-calculator'}
+];
+/* 每个角色：{name, account, email, results, selected, loading} */
+let approverState = {};
+
+function renderApprovers() {
+    const wrap = document.getElementById('approversRow');
+    wrap.innerHTML = APPROVER_ROLES.map(function (r) {
+        approverState[r.code] = {name: '', account: '', email: '', results: [], selected: false, loading: false};
+        return `
+        <div class="col-md-4">
+            <label class="form-label fw-bold mb-1"><i class="fas ${r.icon} me-1 text-muted"></i>${r.name} <span class="text-danger">*</span></label>
+            <input type="text" class="form-control form-control-sm" id="ap_${r.code}"
+                   placeholder="输入${r.name}姓名（或域账号）" autocomplete="off"
+                   oninput="onApproverInput('${r.code}')" onfocus="showApproverCandidates('${r.code}')">
+            <div id="ap_list_${r.code}" class="list-group list-group-flush small mt-1" style="max-height:170px;overflow-y:auto"></div>
+            <div id="ap_hint_${r.code}" class="small mt-1 text-muted">输入姓名后自动查 AD</div>
+        </div>`;
+    }).join('');
+}
+
+let approverTimers = {};
+
+function onApproverInput(code) {
+    const val = document.getElementById('ap_' + code).value.trim();
+    const st = approverState[code];
+    st.name = val;
+    st.account = ''; st.email = ''; st.selected = false;
+    clearTimeout(approverTimers[code]);
+    closeApproverList(code);
+    if (!val) {
+        document.getElementById('ap_hint_' + code).innerHTML = '<span class="text-muted">输入姓名后自动查 AD</span>';
+        return;
+    }
+    document.getElementById('ap_hint_' + code).innerHTML = '<span class="text-muted"><i class="fas fa-spinner fa-spin"></i> 查询 AD 中...</span>';
+    approverTimers[code] = setTimeout(function () { searchApprover(code, val); }, 450);
+}
+
+function searchApprover(code, q) {
+    const st = approverState[code];
+    fetch('/api/ad/search-user?q=' + encodeURIComponent(q))
+        .then(function (r) { return r.json(); })
+        .then(function (resp) {
+            if (st.name !== q) return;            // 输入已变化，丢弃过期结果
+            if (!resp.success) {
+                document.getElementById('ap_hint_' + code).innerHTML =
+                    '<span class="text-danger"><i class="fas fa-exclamation-circle"></i> ' + escapeHtml(resp.message || 'AD 查询失败') + '</span>';
+                return;
+            }
+            st.results = resp.data || [];
+            if (st.results.length === 0) {
+                closeApproverList(code);
+                document.getElementById('ap_hint_' + code).innerHTML =
+                    '<span class="text-danger"><i class="fas fa-times-circle"></i> AD 中未找到「' + escapeHtml(q) + '」</span>';
+                return;
+            }
+            if (st.results.length === 1) {
+                selectApprover(code, 0);
+                return;
+            }
+            st.selected = false;
+            document.getElementById('ap_hint_' + code).innerHTML =
+                '<span class="text-warning"><i class="fas fa-list"></i> 匹配到 ' + st.results.length + ' 个，请选择：</span>';
+            renderApproverCandidates(code);
+        })
+        .catch(function () {
+            document.getElementById('ap_hint_' + code).innerHTML =
+                '<span class="text-danger"><i class="fas fa-exclamation-circle"></i> AD 查询失败，请稍后重试</span>';
+        });
+}
+
+function renderApproverCandidates(code) {
+    const st = approverState[code];
+    const list = document.getElementById('ap_list_' + code);
+    list.innerHTML = st.results.map(function (u, i) {
+        const label = escapeHtml(u.display_name || u.account) + ' <span class="text-muted">(' + escapeHtml(u.account) + ')</span>' +
+            (u.email ? '<br><span class="text-muted" style="font-size:11px">' + escapeHtml(u.email) + '</span>' : '');
+        return '<button type="button" class="list-group-item list-group-item-action py-1" onclick="selectApprover(\'' + code + '\', ' + i + ')">' + label + '</button>';
+    }).join('');
+    list.classList.remove('d-none');
+}
+
+function showApproverCandidates(code) {
+    const st = approverState[code];
+    if (st && st.results && st.results.length > 1 && !st.selected) renderApproverCandidates(code);
+}
+
+function closeApproverList(code) {
+    const list = document.getElementById('ap_list_' + code);
+    if (list) { list.innerHTML = ''; list.classList.add('d-none'); }
+}
+
+function selectApprover(code, idx) {
+    const st = approverState[code];
+    const u = st.results[idx];
+    if (!u) return;
+    const roleName = (APPROVER_ROLES.find(function (r) { return r.code === code; }) || {}).name || code;
+    st.name = (u.display_name || u.account);
+    st.account = u.account || '';
+    st.email = u.email || '';
+    st.selected = !!st.account;
+    document.getElementById('ap_' + code).value = st.name;
+    closeApproverList(code);
+    let html = '<span class="text-success"><i class="fas fa-check-circle"></i> ' + escapeHtml(st.account) + '</span>';
+    if (st.email) {
+        html += '<br><span class="text-success" style="font-size:11px">' + escapeHtml(st.email) + '</span>';
+    } else {
+        html += '<br><span class="text-danger">该账号在 AD 中未配置邮箱，无法发送审批邮件</span>';
+    }
+    document.getElementById('ap_hint_' + code).innerHTML = html;
+    if (!st.email) {
+        showToast('error', roleName + ' 的 AD 账号未配置邮箱：' + st.account);
+    }
+}
+
+/* ===================== 物料明细 ===================== */
+let reasonsCache = [];
+let rowIdx = 0;
+let stockLoadTimers = {};
+
+function loadReasons(cb) {
+    apiGet('/api/special-reasons', function (resp) {
+        reasonsCache = resp.data || [];
+        if (cb) cb();
+    }, function (err) {
+        showToast('error', '领用原因加载失败: ' + (err.message || ''));
+        if (cb) cb();
+    });
+}
+
+function reasonOptionsHtml(selected) {
+    let html = '<option value="">请选择领用原因</option>';
+    reasonsCache.forEach(function (r) {
+        html += '<option value="' + escapeHtml(r.code) + '"' + (r.code === selected ? ' selected' : '') + '>' +
+            escapeHtml(r.name_zh) + (r.name_en ? ' / ' + escapeHtml(r.name_en) : '') + '</option>';
+    });
+    return html;
+}
+
+function addRow(prefill) {
+    prefill = prefill || {};
+    const idx = rowIdx++;
+    const tbody = document.getElementById('itemsBody');
+    const tr = document.createElement('tr');
+    tr.id = 'item-row-' + idx;
+    tr.innerHTML = `
+        <td class="text-center item-num">${tbody.children.length + 1}</td>
+        <td style="position:relative">
+            <input type="text" class="form-control form-control-sm" id="part_number_${idx}" placeholder="输入Part Number"
+                   style="text-transform: uppercase" oninput="this.value = this.value.toUpperCase()"
+                   onblur="onPartBlur(${idx})" value="${escapeHtml(prefill.part_number || '')}">
+            <div class="stock-info" id="stock_info_${idx}"></div>
+        </td>
+        <td>
+            <input type="number" class="form-control form-control-sm" id="quantity_${idx}" placeholder="数量"
+                   min="0" step="0.0001" oninput="calcLineTotal(${idx})" value="${prefill.quantity != null ? prefill.quantity : ''}">
+        </td>
+        <td><input type="text" class="form-control form-control-sm" id="price_${idx}" readonly placeholder="自动获取"></td>
+        <td><input type="text" class="form-control form-control-sm" id="total_amount_${idx}" readonly></td>
+        <td><input type="text" class="form-control form-control-sm" id="stock_qty_${idx}" readonly placeholder="自动获取"></td>
+        <td><input type="text" class="form-control form-control-sm" id="stock_loc_${idx}" readonly placeholder="自动获取"></td>
+        <td>
+            <select class="form-select form-select-sm" id="reason_code_${idx}" onchange="onReasonChange(${idx})">
+                ${reasonOptionsHtml(prefill.reason_code || '')}
+            </select>
+            <input type="text" class="form-control form-control-sm mt-1 d-none" id="reason_other_${idx}"
+                   placeholder="「其他」补充说明（选填）">
+        </td>
+        <td class="text-center">
+            <button type="button" class="btn btn-outline-danger btn-sm" onclick="removeRow(${idx})" title="删除此行">
+                <i class="fas fa-times"></i>
+            </button>
+        </td>`;
+    tbody.appendChild(tr);
+    updateRowNumbers();
+    if (prefill.part_number) loadStockInfo(idx);
+    onReasonChange(idx);
+}
+
+function onReasonChange(idx) {
+    const sel = document.getElementById('reason_code_' + idx);
+    const other = document.getElementById('reason_other_' + idx);
+    if (sel && other) other.classList.toggle('d-none', sel.value !== 'other');
+}
+
+function removeRow(idx) {
+    const tr = document.getElementById('item-row-' + idx);
+    if (tr) tr.remove();
+    delete stockLoadTimers[idx];
+    updateRowNumbers();
+    calcTotal();
+}
+
+function updateRowNumbers() {
+    document.querySelectorAll('#itemsBody .item-num').forEach(function (el, i) { el.textContent = i + 1; });
+}
+
+function onPartBlur(idx) {
+    const input = document.getElementById('part_number_' + idx);
+    if (!input) return;
+    input.value = input.value.trim().toUpperCase();
+    if (!input.value) return;
+    clearTimeout(stockLoadTimers[idx]);
+    stockLoadTimers[idx] = setTimeout(function () { loadStockInfo(idx); }, 300);
+}
+
+function loadStockInfo(idx) {
+    const pn = (document.getElementById('part_number_' + idx).value || '').trim();
+    if (!pn) return;
+    const infoEl = document.getElementById('stock_info_' + idx);
+    infoEl.innerHTML = '<small class="text-muted"><i class="fas fa-spinner fa-spin"></i> 查询 CSI 中...</small>';
+    fetch('/api/validate/part-stock?part_number=' + encodeURIComponent(pn))
+        .then(function (r) { return r.json(); })
+        .then(function (resp) {
+            if (!resp.success) {
+                infoEl.innerHTML = '<small class="text-danger">' + escapeHtml(resp.message || '查询失败') + '</small>';
+                return;
+            }
+            const d = resp.data || {};
+            document.getElementById('stock_qty_' + idx).value = d.stock_qty != null ? d.stock_qty : '';
+            document.getElementById('price_' + idx).value = d.price != null ? d.price : '';
+            document.getElementById('stock_loc_' + idx).value = d.locations || (d.location || '');
+            infoEl.innerHTML = '<small class="text-success"><i class="fas fa-check"></i> 已带出单价/库存</small>';
+            calcLineTotal(idx);
+        })
+        .catch(function () {
+            infoEl.innerHTML = '<small class="text-danger">CSI 查询失败</small>';
+        });
+}
+
+function calcLineTotal(idx) {
+    const qty = parseFloat(document.getElementById('quantity_' + idx).value) || 0;
+    const price = parseFloat(document.getElementById('price_' + idx).value) || 0;
+    const total = qty * price;
+    document.getElementById('total_amount_' + idx).value = total > 0 ? total.toFixed(2) : '';
+    calcTotal();
+}
+
+function calcTotal() {
+    let total = 0;
+    document.querySelectorAll('[id^="total_amount_"]').forEach(function (el) {
+        total += parseFloat(el.value) || 0;
+    });
+    const el = document.getElementById('totalInfo');
+    if (el) el.textContent = '总金额: ' + total.toFixed(2);
+}
+
+/* ===================== 提交 ===================== */
+function submitSpecialRequest() {
+    const btn = document.getElementById('submitBtn');
+    if (btn.disabled) return;
+
+    // 1. 三个审批人必须都已从 AD 带出账号+邮箱
+    const approvers = {};
+    for (let i = 0; i < APPROVER_ROLES.length; i++) {
+        const r = APPROVER_ROLES[i];
+        const st = approverState[r.code] || {};
+        if (!st.name) { showToast('error', '请输入' + r.name + '姓名'); return; }
+        if (!st.selected || !st.account) { showToast('error', r.name + '「' + st.name + '」尚未从 AD 候选中选定'); return; }
+        if (!st.email) { showToast('error', r.name + '「' + st.name + '」在 AD 中未配置邮箱，无法发送审批邮件'); return; }
+        approvers[r.code] = {name: st.name, account: st.account, email: st.email};
+    }
+
+    // 2. 明细校验
+    const items = [];
+    const rows = document.querySelectorAll('#itemsBody tr');
+    for (let i = 0; i < rows.length; i++) {
+        const tr = rows[i];
+        const idx = tr.id.replace('item-row-', '');
+        const rowNo = tr.querySelector('.item-num').textContent;
+        const pn = (document.getElementById('part_number_' + idx).value || '').trim().toUpperCase();
+        const qtyRaw = (document.getElementById('quantity_' + idx).value || '').trim();
+        const qty = parseFloat(qtyRaw);
+        const reasonCode = document.getElementById('reason_code_' + idx).value;
+        if (!pn) { showToast('error', '第 ' + rowNo + ' 行请填写 Part Number'); return; }
+        if (!qtyRaw || isNaN(qty) || qty <= 0) { showToast('error', '第 ' + rowNo + ' 行数量必须大于 0'); return; }
+        if (!reasonCode) { showToast('error', '第 ' + rowNo + ' 行请选择领用原因'); return; }
+        const priceVal = (document.getElementById('price_' + idx).value || '').trim();
+        const stockQtyVal = (document.getElementById('stock_qty_' + idx).value || '').trim();
+        items.push({
+            part_number: pn,
+            quantity: qty,
+            price: priceVal !== '' && !isNaN(parseFloat(priceVal)) ? parseFloat(priceVal) : null,
+            stock_qty: stockQtyVal !== '' && !isNaN(parseFloat(stockQtyVal)) ? parseFloat(stockQtyVal) : null,
+            stock_loc: document.getElementById('stock_loc_' + idx).value || null,
+            reason_code: reasonCode
+        });
+    }
+    if (items.length === 0) { showToast('error', '请至少添加一行物料'); return; }
+
+    // 「其他」补充说明：附加到备注（若有）
+    let remark = document.getElementById('remark').value.trim();
+    const otherNotes = [];
+    rows.forEach(function (tr) {
+        const idx = tr.id.replace('item-row-', '');
+        const sel = document.getElementById('reason_code_' + idx);
+        const otherEl = document.getElementById('reason_other_' + idx);
+        if (sel && sel.value === 'other' && otherEl && otherEl.value.trim()) {
+            otherNotes.push(otherEl.value.trim());
+        }
+    });
+    if (otherNotes.length) {
+        remark = (remark ? remark + '；' : '') + '其他原因说明: ' + otherNotes.join('；');
+    }
+
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>提交中...';
+
+    apiPost('/api/requests/special', {
+        items: items,
+        approvers: approvers,
+        remark: remark,
+        is_urgent: document.getElementById('isUrgent').checked ? 1 : 0
+    }, function (resp) {
+        showToast('success', resp.message || '提交成功');
+        setTimeout(function () { window.location.href = '/request/' + resp.id; }, 1000);
+    }, function (err) {
+        showToast('error', err.message || '提交失败');
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-paper-plane me-1"></i>提交申请（进入 3 级并行审批）';
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    renderApprovers();
+    loadReasons(function () {
+        addRow();
+        addRow();
+    });
+});
+</script>
+{% endblock %}

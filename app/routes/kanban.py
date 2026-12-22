@@ -87,7 +87,11 @@ def get_kanban_cards():
                     card['request_type_label'] = '退料'
                     card['return_coils'] = return_coil_map.get(row['id'], [])
                 else:
-                    card['request_type_label'] = '最小包装' if row.get('request_type') == 'minpack' else '领料'
+                    _rt = row.get('request_type')
+                    card['request_type_label'] = (
+                        '最小包装' if _rt == 'minpack'
+                        else ('特殊领用' if _rt == 'special_issue' else '领料')
+                    )
                 # 决定按钮
                 if user['role'] == 'warehouse':
                     card['actions'] = STATUS_ACTIONS_WAREHOUSE.get(s, [])

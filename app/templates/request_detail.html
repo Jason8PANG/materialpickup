@@ -76,6 +76,32 @@
                 </div>
             </div>
 
+            <!-- 特殊领用：3 级并行审批进度（制造主管 / 计划员 / 成本会计，任意顺序） -->
+            <div class="card shadow-sm mb-3 d-none" id="specialApprovalsCard">
+                <div class="card-header bg-white py-3">
+                    <h5 class="mb-0"><i class="fas fa-user-check me-2 text-warning"></i>特殊领用并行审批进度
+                        <small class="text-muted fw-normal ms-2">3 级并行：任意顺序，全部同意后进入仓库备料；任一人驳回则整单驳回</small>
+                    </h5>
+                </div>
+                <div class="card-body p-0">
+                    <div class="table-responsive">
+                        <table class="table table-bordered align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th style="width:140px">审批角色</th>
+                                    <th style="width:140px">审批人</th>
+                                    <th>AD 账号</th>
+                                    <th style="width:110px">状态</th>
+                                    <th style="width:170px">审批时间</th>
+                                    <th>审批意见</th>
+                                </tr>
+                            </thead>
+                            <tbody id="specialApprovalsBody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
             <!-- 明细表格 -->
             <div class="card shadow-sm mb-3">
                 <div class="card-header bg-white py-3" id="itemsHeader">
@@ -531,6 +557,7 @@ function loadRequestDetail() {
             }, function () { /* 静默失败：网络/权限错误不影响主流程，最多绿底不显示 */ });
         }
         renderReturnItems(resp.request);
+        renderSpecialApprovals(resp.request);
         renderActions(resp.request);
         renderLogs(resp.logs);
     }, function (err) {
@@ -539,8 +566,38 @@ function loadRequestDetail() {
     });
 }
 
-function renderReturnItems(request) {
-    // 退料单：显示退料清单（卷标维度）
+function renderSpecialApprovals(request) {
+    const card = document.getElementById('specialApprovalsCard');
+    if (!card) return;
+    const list = request.approvals || [];
+    if (request.request_type !== 'special_issue' && list.length === 0) {
+        card.classList.add('d-none');
+        return;
+    }
+    card.classList.remove('d-none');
+    const tbody = document.getElementById('specialApprovalsBody');
+    if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">暂无审批记录</td></tr>';
+        return;
+    }
+    const badge = {
+        pending: '<span class="badge bg-secondary">待审批</span>',
+        approved: '<span class="badge bg-success">已通过</span>',
+        rejected: '<span class="badge bg-danger">已驳回</span>'
+    };
+    tbody.innerHTML = list.map(function (a) {
+        return '<tr>' +
+            '<td class="fw-bold">' + escapeHtml(a.role_name || a.role_code || '-') + '</td>' +
+            '<td>' + escapeHtml(a.approver_name || '-') + '</td>' +
+            '<td>' + escapeHtml(a.ad_account || '-') + '</td>' +
+            '<td>' + (badge[a.status] || escapeHtml(a.status || '-')) + '</td>' +
+            '<td>' + escapeHtml(a.approve_time || '-') + '</td>' +
+            '<td>' + escapeHtml(a.comment || '-') + '</td>' +
+            '</tr>';
+    }).join('');
+}
+
+function renderReturnItems(request) {    // 退料单：显示退料清单（卷标维度）
     const card = document.getElementById('returnItemsCard');
     if (!card) return;
     if (request.request_type !== 'return') {
@@ -765,7 +822,7 @@ function renderItems(items) {
             <td class="text-end"><strong>${item.total_amount != null ? item.total_amount : '-'}</strong></td>
             <td class="text-end">${item.stock_qty != null ? item.stock_qty : '-'}</td>
             <td>${escapeHtml(item.stock_loc || '-')}</td>
-            <td>${item.replenish_reason || '-'}${item.replenish_reason_other ? ' (' + escapeHtml(item.replenish_reason_other) + ')' : ''}</td>
+            <td>${item.reason_code ? escapeHtml(item.reason_name || item.reason_code) : (item.replenish_reason || '-')}${!item.reason_code && item.replenish_reason_other ? ' (' + escapeHtml(item.replenish_reason_other) + ')' : ''}</td>
             <td>${batchCell}</td>
             <td>
                 <div class="d-flex gap-1 align-items-center">

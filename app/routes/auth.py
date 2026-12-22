@@ -136,6 +136,32 @@ def login():
     })
 
 
+@auth_bp.route('/api/ad/search-user', methods=['GET'])
+def search_ad_user():
+    """AD 查人（登录用户可用）：?q=姓名/账号 模糊匹配，返回 [{display_name, account, email}]（最多 20 条）。
+
+    查不到返回空数组；LDAP 异常返回 500 + 明确提示。
+    """
+    user = session.get('user')
+    if not user:
+        return jsonify({'success': False, 'message': '未登录'}), 401
+
+    q = (request.args.get('q') or '').strip()
+    if not q:
+        return jsonify({'success': True, 'data': []})
+    if len(q) > 64:
+        return jsonify({'success': False, 'message': '查询内容过长'}), 400
+
+    from app.services.ad_service import search_ad_users
+    try:
+        users = search_ad_users(q, limit=20)
+    except Exception as e:  # noqa: BLE001 - LDAP 异常统一转 500 并给明确提示
+        logger.error(f'AD search failed q={q!r}: {e}')
+        return jsonify({'success': False, 'message': f'AD 查询失败，请稍后重试或联系管理员: {e}'}), 500
+
+    return jsonify({'success': True, 'data': users})
+
+
 @auth_bp.route('/api/auth/logout', methods=['POST'])
 def logout():
     session.clear()

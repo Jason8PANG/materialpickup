@@ -46,6 +46,39 @@ def minpack_request_page():
     return render_template('minpack_request_form.html')
 
 
+@pages.route('/request/special/new')
+def special_request_page():
+    """新建特殊领用物料申请（3 级并行审批）"""
+    if not session.get('user'):
+        return redirect(url_for('pages.login_page'))
+    user = session['user']
+    if user['role'] not in ('requester', 'admin'):
+        return '权限不足', 403
+    return render_template('special_request_form.html')
+
+
+@pages.route('/admin/special-reasons')
+def admin_special_reasons_page():
+    """领用原因字典维护（仅 admin）"""
+    if not session.get('user'):
+        return redirect(url_for('pages.login_page'))
+    user = session['user']
+    if user['role'] != 'admin':
+        return '权限不足', 403
+    return render_template('admin_special_reasons.html')
+
+
+@pages.route('/admin/reason-codes')
+def admin_reason_codes_page():
+    """Infor Reason Code 维护（仅 admin）"""
+    if not session.get('user'):
+        return redirect(url_for('pages.login_page'))
+    user = session['user']
+    if user['role'] != 'admin':
+        return '权限不足', 403
+    return render_template('admin_reason_codes.html')
+
+
 @pages.route('/return/new')
 def return_request_page():
     """新建物料退料申请（生产发起，手机/PDA 兼容）"""

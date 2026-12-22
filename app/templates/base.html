@@ -28,7 +28,7 @@
                     </li>
                     {% endif %}
                     {# 菜单可见性统一走角色—页面权限矩阵（admin 恒可见）；分组内任一子项可见则显示该下拉 #}
-                    {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('return_new') or can_access_page('wire_count') %}
+                    {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('return_new') or can_access_page('wire_count') %}
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
                             <i class="fas fa-plus-circle me-1"></i><span data-i18n="nav.new">新建</span>
@@ -40,10 +40,13 @@
                             {% if can_access_page('request_minpack') %}
                             <li><a class="dropdown-item" href="/request/minpack/new"><i class="fas fa-cube me-2"></i><span data-i18n="nav.new_minpack">新建最小包装物料申请</span></a></li>
                             {% endif %}
+                            {% if can_access_page('request_special') %}
+                            <li><a class="dropdown-item" href="/request/special/new"><i class="fas fa-star me-2"></i><span data-i18n="nav.new_special">特殊领用物料申请</span></a></li>
+                            {% endif %}
                             {% if can_access_page('return_new') %}
                             <li><a class="dropdown-item" href="/return/new"><i class="fas fa-undo-alt me-2"></i><span data-i18n="nav.new_return">新建物料退料申请</span></a></li>
                             {% endif %}
-                            {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('return_new') %}
+                            {% if can_access_page('request_new') or can_access_page('request_minpack') or can_access_page('request_special') or can_access_page('return_new') %}
                             <li><hr class="dropdown-divider"></li>
                             {% endif %}
                             {% if can_access_page('wire_count') %}
@@ -120,6 +123,8 @@
                             <li><a class="dropdown-item" href="/admin/roles"><i class="fas fa-user-shield me-2"></i><span data-i18n="nav.roles">角色权限</span></a></li>
                             <li><a class="dropdown-item" href="/admin/csi-alert"><i class="fas fa-envelope-open-text me-2"></i><span data-i18n="nav.csi_alert">失败邮件通知</span></a></li>
                             <li><a class="dropdown-item" href="/admin/email-log"><i class="fas fa-envelope-circle-check me-2"></i><span data-i18n="nav.email_log">邮件发送日志</span></a></li>
+                            <li><a class="dropdown-item" href="/admin/special-reasons"><i class="fas fa-list-ul me-2"></i><span data-i18n="nav.special_reasons">领用原因字典</span></a></li>
+                            <li><a class="dropdown-item" href="/admin/reason-codes"><i class="fas fa-tags me-2"></i><span data-i18n="nav.reason_codes">Reason Code 维护</span></a></li>
                         </ul>
                     </li>
                     {% endif %}

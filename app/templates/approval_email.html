@@ -9,7 +9,7 @@
     <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
 </head>
 <body class="bg-light">
-    <div class="container py-4" style="max-width:700px;">
+    <div class="container py-4" style="max-width:720px;">
         <div id="loadingContent" class="text-center py-5">
             <div class="spinner-border text-primary"></div>
             <p class="mt-2">加载审批信息...</p>
@@ -18,7 +18,7 @@
         <div id="approvalContent" class="d-none">
             <div class="text-center mb-4">
                 <i class="fas fa-clipboard-list text-primary" style="font-size:2rem;"></i>
-                <h4 class="mt-2">领料审批</h4>
+                <h4 class="mt-2" id="approvalTitle">领料审批</h4>
             </div>
 
             <!-- 基本信息 -->
@@ -33,6 +33,16 @@
                         <div class="col-6"><span class="text-muted" data-i18n="detail.requester">申请人：</span><span id="arequester">-</span></div>
                         <div class="col-6"><span class="text-muted" data-i18n="detail.time">申请时间：</span><span id="arequestTime">-</span></div>
                         <div class="col-6"><span class="text-muted" data-i18n="admin.col_site">站点：</span><span id="asiteref">-</span></div>
+                        <div class="col-6 d-none" id="approvalStatusRow">
+                            <span class="text-muted">单据状态：</span><span id="areqStatus">-</span>
+                        </div>
+                        <div class="col-12 d-none" id="approvalRoleRow">
+                            <span class="text-muted">当前审批人：</span>
+                            <strong id="aRoleName">-</strong> · <span id="aApproverName">-</span>
+                        </div>
+                        <div class="col-12 d-none" id="approvalRemarkRow">
+                            <span class="text-muted">备注：</span><span id="aremark">-</span>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -48,12 +58,11 @@
                             <thead class="table-light">
                                 <tr>
                                     <th>#</th>
-                                    <th data-i18n="form.job_order">工单号</th>
                                     <th>Part Number</th>
-                                    <th data-i18n="form.quantity">数量</th>
-                                    <th data-i18n="form.price">单价</th>
-                                    <th data-i18n="form.total_amount">行总金额</th>
-                                    <th data-i18n="form.replenish_reason">补料原因</th>
+                                    <th class="text-end">数量</th>
+                                    <th class="text-end">单价</th>
+                                    <th class="text-end">总金额</th>
+                                    <th>领用原因</th>
                                 </tr>
                             </thead>
                             <tbody id="aitemsBody">
@@ -63,8 +72,17 @@
                 </div>
             </div>
 
+            <!-- 已处理提示（幂等 / 已审批） -->
+            <div id="processedBox" class="card shadow-sm mb-3 d-none">
+                <div class="card-body text-center py-4">
+                    <div id="processedIcon" style="font-size:2.2rem;"></div>
+                    <h5 class="mt-2 mb-1" id="processedTitle">已审批</h5>
+                    <p class="text-muted mb-0 small" id="processedDesc"></p>
+                </div>
+            </div>
+
             <!-- 审批操作 -->
-            <div class="card shadow-sm mb-3">
+            <div class="card shadow-sm mb-3" id="actionCard">
                 <div class="card-body">
                     <div class="mb-3">
                         <label class="form-label fw-bold" data-i18n="detail.approve_comment">审批意见</label>
@@ -103,6 +121,11 @@
     <script src="https://unpkg.com/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
     <script>
     const TOKEN = '{{ token }}';
+    const APPROVAL_STATUS_LABELS = {pending: '待审批', approved: '已通过', rejected: '已驳回'};
+    const REQ_STATUS_LABELS = {
+        pending_approval: '待审批', pending_prep: '待备料', prepping: '备料中',
+        short: '缺料', ready_pickup: '待取料', completed: '已完成', rejected: '已驳回'
+    };
 
     document.addEventListener('DOMContentLoaded', function () {
         fetch('/api/approve/token/' + TOKEN)
@@ -115,16 +138,31 @@
                     return;
                 }
                 const req = resp.request;
+                const appr = req.approval || null;
+
+                document.getElementById('approvalTitle').textContent = appr ? '特殊领用物料审批' : '领料审批';
                 document.getElementById('arequestId').textContent = req.id;
                 document.getElementById('arequester').textContent = req.requester;
                 document.getElementById('arequestTime').textContent = req.request_time || '-';
                 document.getElementById('asiteref').textContent = req.siteref || '-';
 
+                if (appr) {
+                    document.getElementById('approvalRoleRow').classList.remove('d-none');
+                    document.getElementById('aRoleName').textContent = appr.role_name || '-';
+                    document.getElementById('aApproverName').textContent = appr.approver_name || '-';
+                    document.getElementById('approvalStatusRow').classList.remove('d-none');
+                    document.getElementById('areqStatus').textContent = REQ_STATUS_LABELS[req.status] || req.status;
+                    if (req.remark) {
+                        document.getElementById('approvalRemarkRow').classList.remove('d-none');
+                        document.getElementById('aremark').textContent = req.remark;
+                    }
+                }
+
                 // 渲染明细
                 const tbody = document.getElementById('aitemsBody');
                 const items = req.items || [];
                 if (items.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted" data-i18n="detail.no_items">暂无明细</td></tr>';
+                    tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted" data-i18n="detail.no_items">暂无明细</td></tr>';
                 } else {
                     tbody.innerHTML = '';
                     var totalAmt = 0;
@@ -132,19 +170,57 @@
                         var price = item.price != null ? parseFloat(item.price).toFixed(4) : '-';
                         var lineTotal = item.total_amount != null ? parseFloat(item.total_amount).toFixed(2) : (item.price && item.quantity ? (parseFloat(item.price) * parseFloat(item.quantity)).toFixed(2) : '-');
                         if (lineTotal !== '-') totalAmt += parseFloat(lineTotal);
+                        let reasonText = item.reason_name || item.reason_code || '';
+                        if (!reasonText) {
+                            reasonText = (item.replenish_reason || '-') + (item.replenish_reason_other ? ' (' + item.replenish_reason_other + ')' : '');
+                            if (item.job_order) reasonText = item.job_order + ' / ' + reasonText;
+                        }
                         const tr = document.createElement('tr');
                         tr.innerHTML = `
                             <td class="text-center">${i+1}</td>
-                            <td>${escapeHtml(item.job_order)}</td>
                             <td>${escapeHtml(item.part_number)}</td>
                             <td class="text-end">${item.quantity}</td>
                             <td class="text-end">${price}</td>
                             <td class="text-end"><strong>${lineTotal}</strong></td>
-                            <td>${item.replenish_reason || '-'}</td>
+                            <td>${escapeHtml(reasonText)}</td>
                         `;
                         tbody.appendChild(tr);
                     });
                     document.getElementById('atotalAmount').textContent = totalAmt.toFixed(2);
+                }
+
+                // 特殊领用：已处理 / 不可操作时显示「已审批」提示，隐藏审批按钮
+                if (appr) {
+                    const actionCard = document.getElementById('actionCard');
+                    if (!req.can_action) {
+                        actionCard.classList.add('d-none');
+                        const box = document.getElementById('processedBox');
+                        box.classList.remove('d-none');
+                        const icon = document.getElementById('processedIcon');
+                        const title = document.getElementById('processedTitle');
+                        const desc = document.getElementById('processedDesc');
+                        if (appr.status === 'approved') {
+                            icon.innerHTML = '<i class="fas fa-check-circle text-success"></i>';
+                            title.textContent = '已审批';
+                            desc.textContent = '您（' + appr.role_name + '）已通过该申请，无需重复操作。';
+                        } else if (appr.status === 'rejected') {
+                            icon.innerHTML = '<i class="fas fa-times-circle text-danger"></i>';
+                            title.textContent = '已审批';
+                            desc.textContent = '您（' + appr.role_name + '）已驳回该申请，无需重复操作。';
+                        } else if (req.status === 'rejected') {
+                            icon.innerHTML = '<i class="fas fa-ban text-danger"></i>';
+                            title.textContent = '单据已驳回';
+                            desc.textContent = '该申请已被其他审批人驳回，无需再审批。';
+                        } else if (req.status === 'pending_prep') {
+                            icon.innerHTML = '<i class="fas fa-check-circle text-success"></i>';
+                            title.textContent = '审批已完成';
+                            desc.textContent = '3 级审批已全部通过，单据已进入待备料。';
+                        } else {
+                            icon.innerHTML = '<i class="fas fa-info-circle text-secondary"></i>';
+                            title.textContent = '已审批';
+                            desc.textContent = '该审批已处理，单据当前状态：' + (REQ_STATUS_LABELS[req.status] || req.status);
+                        }
+                    }
                 }
 
                 document.getElementById('loadingContent').classList.add('d-none');
@@ -183,9 +259,23 @@
         })
         .then(r => r.json())
         .then(resp => {
-            document.querySelector('.container').innerHTML = resp.success
-                ? '<div class="text-center py-5"><div style="font-size:4rem;color:#10b981;"><i class="fas fa-check-circle"></i></div><h3 class="mt-3 text-success">审批已完成</h3><p class="text-muted">' + (action === 'approve' ? '已批准通过' : '已驳回') + '</p></div>'
-                : '<div class="text-center py-5"><div style="font-size:4rem;color:#f59e0b;"><i class="fas fa-exclamation-circle"></i></div><h3 class="mt-3 text-warning">操作未完成</h3><p class="text-muted">' + (resp.message || '操作失败，请重试或联系管理员。') + '</p></div>';
+            if (resp.success && resp.already_processed) {
+                document.querySelector('.container').innerHTML =
+                    '<div class="text-center py-5"><div style="font-size:4rem;color:#f59e0b;"><i class="fas fa-info-circle"></i></div>' +
+                    '<h3 class="mt-3 text-warning">已审批</h3><p class="text-muted">' + escapeHtml(resp.message || '该审批已处理，无需重复操作') + '</p></div>';
+                return;
+            }
+            if (resp.success) {
+                const allDone = resp.all_approved;
+                document.querySelector('.container').innerHTML =
+                    '<div class="text-center py-5"><div style="font-size:4rem;color:#10b981;"><i class="fas fa-check-circle"></i></div>' +
+                    '<h3 class="mt-3 text-success">操作成功</h3><p class="text-muted">' + escapeHtml(resp.message || (action === 'approve' ? '已批准通过' : '已驳回')) + '</p>' +
+                    (allDone === false && action === 'approve' ? '<p class="small text-muted">3 级并行审批：等待其余审批人处理</p>' : '') + '</div>';
+            } else {
+                document.querySelector('.container').innerHTML =
+                    '<div class="text-center py-5"><div style="font-size:4rem;color:#f59e0b;"><i class="fas fa-exclamation-circle"></i></div>' +
+                    '<h3 class="mt-3 text-warning">操作未完成</h3><p class="text-muted">' + escapeHtml(resp.message || '操作失败，请重试或联系管理员。') + '</p></div>';
+            }
         })
         .catch(err => {
             document.querySelector('.container').innerHTML = '<div class="text-center py-5"><div style="font-size:4rem;color:#ef4444;"><i class="fas fa-times-circle"></i></div><h3 class="mt-3 text-danger">操作失败</h3><p class="text-muted">网络错误: ' + err.message + '</p></div>';

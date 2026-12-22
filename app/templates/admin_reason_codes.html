@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Reason Code 维护 - 物料领取看板{% endblock %}
+{% block content %}
+<div class="card shadow-sm">
+    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+        <div>
+            <h5 class="mb-0"><i class="fas fa-tags me-2 text-primary"></i>Reason Code 维护</h5>
+            <small class="text-muted">Infor Reason Code（kr_reason_code）：仓库备料完成时选择，当前页面仅供维护/查看</small>
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="showAddCode()">
+            <i class="fas fa-plus me-1"></i>新增
+        </button>
+    </div>
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover table-bordered align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th style="width:60px">ID</th>
+                        <th style="width:100px">Code</th>
+                        <th>Description</th>
+                        <th style="width:160px">Inventory Adjustment</th>
+                        <th style="width:120px">Unit Code 1</th>
+                        <th style="width:80px">排序</th>
+                        <th style="width:80px">状态</th>
+                        <th style="width:130px" class="text-center">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="codeTableBody">
+                    <tr><td colspan="8" class="text-center text-muted">加载中...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- 新增/编辑弹窗 -->
+<div class="modal fade" id="codeModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="codeModalTitle">新增 Reason Code</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="editCodeId">
+                <div class="mb-3">
+                    <label class="form-label">Code <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" id="fCode" maxlength="16" placeholder="大写字母/数字/下划线，如 C3">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Description <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" id="fDescription" maxlength="128" placeholder="如 CONSUMABLE USE">
+                </div>
+                <div class="row g-3 mb-3">
+                    <div class="col-6">
+                        <label class="form-label">Inventory Adjustment（科目）</label>
+                        <input type="text" class="form-control" id="fInvAdj" maxlength="16" placeholder="如 503100">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">Unit Code 1</label>
+                        <input type="text" class="form-control" id="fUnitCode1" maxlength="16" placeholder="如 2080">
+                    </div>
+                </div>
+                <div class="row g-3">
+                    <div class="col-6">
+                        <label class="form-label">排序（小的在前）</label>
+                        <input type="number" class="form-control" id="fCodeSortNo" value="0">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">启用</label>
+                        <select class="form-select" id="fCodeEnabled">
+                            <option value="1">启用</option>
+                            <option value="0">停用</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="saveCodeBtn">保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function escAttr(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function loadCodes() {
+    apiGet('/api/admin/reason-codes', function (resp) {
+        const rows = resp.data || [];
+        const tbody = document.getElementById('codeTableBody');
+        if (rows.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted">暂无数据</td></tr>';
+            return;
+        }
+        tbody.innerHTML = rows.map(function (r) {
+            return '<tr>' +
+                '<td>' + r.id + '</td>' +
+                '<td><code>' + escapeHtml(r.code) + '</code></td>' +
+                '<td>' + escapeHtml(r.description) + '</td>' +
+                '<td>' + escapeHtml(r.inventory_adjustment || '-') + '</td>' +
+                '<td>' + escapeHtml(r.unit_code_1 || '-') + '</td>' +
+                '<td>' + r.sort_no + '</td>' +
+                '<td>' + (Number(r.enabled) === 1
+                    ? '<span class="badge bg-success">启用</span>'
+                    : '<span class="badge bg-secondary">停用</span>') + '</td>' +
+                '<td class="text-center">' +
+                    '<button class="btn btn-sm btn-outline-primary me-1" title="编辑" ' +
+                        'data-id="' + escAttr(r.id) + '" data-code="' + escAttr(r.code) + '" ' +
+                        'data-desc="' + escAttr(r.description) + '" data-inv="' + escAttr(r.inventory_adjustment || '') + '" ' +
+                        'data-unit="' + escAttr(r.unit_code_1 || '') + '" data-sort="' + escAttr(r.sort_no) + '" ' +
+                        'data-enabled="' + escAttr(r.enabled) + '" onclick="showEditCode(this)"><i class="fas fa-edit"></i></button>' +
+                    '<button class="btn btn-sm btn-outline-danger" title="删除" onclick="deleteCode(' + r.id + ')">' +
+                        '<i class="fas fa-trash"></i></button>' +
+                '</td></tr>';
+        }).join('');
+    }, function (err) {
+        document.getElementById('codeTableBody').innerHTML =
+            '<tr><td colspan="8" class="text-center text-danger">' + escapeHtml(err.message || '加载失败') + '</td></tr>';
+    });
+}
+
+function showAddCode() {
+    document.getElementById('editCodeId').value = '';
+    document.getElementById('codeModalTitle').textContent = '新增 Reason Code';
+    document.getElementById('fCode').value = '';
+    document.getElementById('fDescription').value = '';
+    document.getElementById('fInvAdj').value = '';
+    document.getElementById('fUnitCode1').value = '';
+    document.getElementById('fCodeSortNo').value = '0';
+    document.getElementById('fCodeEnabled').value = '1';
+    new bootstrap.Modal(document.getElementById('codeModal')).show();
+}
+
+function showEditCode(btn) {
+    const d = btn.dataset;
+    document.getElementById('editCodeId').value = d.id;
+    document.getElementById('codeModalTitle').textContent = '编辑 Reason Code';
+    document.getElementById('fCode').value = d.code;
+    document.getElementById('fDescription').value = d.desc;
+    document.getElementById('fInvAdj').value = d.inv || '';
+    document.getElementById('fUnitCode1').value = d.unit || '';
+    document.getElementById('fCodeSortNo').value = d.sort;
+    document.getElementById('fCodeEnabled').value = String(d.enabled);
+    new bootstrap.Modal(document.getElementById('codeModal')).show();
+}
+
+function saveCode() {
+    const id = document.getElementById('editCodeId').value;
+    const data = {
+        code: document.getElementById('fCode').value.trim().toUpperCase(),
+        description: document.getElementById('fDescription').value.trim(),
+        inventory_adjustment: document.getElementById('fInvAdj').value.trim(),
+        unit_code_1: document.getElementById('fUnitCode1').value.trim(),
+        sort_no: parseInt(document.getElementById('fCodeSortNo').value, 10) || 0,
+        enabled: parseInt(document.getElementById('fCodeEnabled').value, 10)
+    };
+    if (!data.code) { showToast('error', '请填写 Code'); return; }
+    if (!data.description) { showToast('error', '请填写 Description'); return; }
+    const ok = function (resp) {
+        showToast('success', resp.message || '保存成功');
+        bootstrap.Modal.getInstance(document.getElementById('codeModal')).hide();
+        loadCodes();
+    };
+    const fail = function (err) { showToast('error', err.message || '保存失败'); };
+    if (id) {
+        apiPut('/api/admin/reason-codes/' + id, data, ok, fail);
+    } else {
+        apiPost('/api/admin/reason-codes', data, ok, fail);
+    }
+}
+
+function deleteCode(id) {
+    if (!confirm('确定删除该 Reason Code 吗？')) return;
+    apiDelete('/api/admin/reason-codes/' + id, function (resp) {
+        showToast('success', resp.message || '删除成功');
+        loadCodes();
+    }, function (err) {
+        showToast('error', err.message || '删除失败');
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    loadCodes();
+    document.getElementById('saveCodeBtn').addEventListener('click', saveCode);
+});
+</script>
+{% endblock %}

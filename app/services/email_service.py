@@ -166,3 +166,97 @@ def send_approval_email(request_info, approve_url, reject_url):
         related_id=request_info.get('request_id'),
         related_key=str(request_info.get('request_id', '') or ''),
     )
+
+
+def send_special_approval_email(approver, request_info):
+    """特殊领用申请 - 3 级并行审批邮件（每个审批人一封，含通过/驳回链接）。
+
+    Args:
+        approver: {role_name, approver_name, email, token}
+        request_info: {request_id, requester, request_time, siteref, remark,
+                       items: [{part_number, quantity, price, total_amount, reason_name}], total_amount}
+    """
+    import html as _html
+
+    def esc(v):
+        return _html.escape(str(v if v is not None else ''), quote=True)
+
+    items = request_info.get('items', [])
+    total_amount = request_info.get('total_amount', 0)
+    site_name = {'310': '苏州工厂', '330': '苏州二厂', '410': '槟城工厂'}.get(
+        str(request_info.get('siteref', '') or ''), str(request_info.get('siteref', '') or ''))
+
+    role_name = approver.get('role_name', '')
+    approver_name = approver.get('approver_name', '')
+    subject = (f"[特殊领用审批-{role_name}] {site_name} - {request_info.get('requester', '')} "
+               f"#{request_info.get('request_id', '')} 总金额:{total_amount}")
+
+    item_rows = ''
+    for i, it in enumerate(items):
+        qty = it.get('quantity', '')
+        price = it.get('price')
+        total = it.get('total_amount')
+        item_rows += f"""
+        <tr>
+            <td style="padding:8px;border:1px solid #e8e8e8;text-align:center;">{i + 1}</td>
+            <td style="padding:8px;border:1px solid #e8e8e8;">{esc(it.get('part_number', ''))}</td>
+            <td style="padding:8px;border:1px solid #e8e8e8;text-align:right;">{esc(qty)}</td>
+            <td style="padding:8px;border:1px solid #e8e8e8;text-align:right;">{esc(price if price is not None else '-')}</td>
+            <td style="padding:8px;border:1px solid #e8e8e8;text-align:right;">{esc(total if total is not None else '-')}</td>
+            <td style="padding:8px;border:1px solid #e8e8e8;">{esc(it.get('reason_name') or it.get('reason_code') or '-')}</td>
+        </tr>"""
+
+    approve_url = f"{Config.BASE_URL.rstrip('/')}/approve/{approver.get('token', '')}"
+    reject_url = approve_url
+
+    html = f"""
+    <div style="max-width:720px;margin:0 auto;font-family:Arial,sans-serif;padding:20px;">
+        <div style="background:#fff;padding:24px;">
+            <p style="margin:0 0 8px;color:#333;">{esc(approver_name)} 您好：</p>
+            <p style="margin:0 0 16px;color:#333;">
+                <strong>{esc(request_info.get('requester', ''))}</strong> 提交了一笔<strong>特殊领用物料申请</strong>，
+                您作为该申请的 <strong style="color:#e6a23c;">{esc(role_name)}</strong> 需要审批。
+                （制造主管 / 计划员 / 成本会计 3 级并行审批，任意顺序，全部同意后进入仓库备料）
+            </p>
+
+            <table style="width:100%;border-collapse:collapse;margin:0 0 16px;font-size:13px;">
+                <thead>
+                    <tr style="background:#f5f7fa;">
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:center;width:32px;">#</th>
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:left;">Part Number</th>
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:right;">数量</th>
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:right;">单价</th>
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:right;">总金额</th>
+                        <th style="padding:8px;border:1px solid #e8e8e8;text-align:left;">领用原因</th>
+                    </tr>
+                </thead>
+                <tbody>{item_rows}</tbody>
+            </table>
+
+            <p style="color:#666;font-size:12px;margin:0 0 4px;">
+                申请单号：#{esc(request_info.get('request_id', ''))} &nbsp;|&nbsp;
+                申请人：{esc(request_info.get('requester', ''))} &nbsp;|&nbsp;
+                站点：{esc(request_info.get('siteref', '') or '-')} &nbsp;|&nbsp;
+                申请时间：{esc(request_info.get('request_time', '') or '-')}
+            </p>
+            <p style="color:#999;font-size:12px;margin:0 0 20px;">
+                <strong>备注：</strong>{esc(request_info.get('remark') or '无')}
+            </p>
+
+            <div style="text-align:center;margin:24px 0;">
+                <a href="{approve_url}" style="display:inline-block;background:#67c23a;color:#fff;padding:12px 36px;border-radius:6px;text-decoration:none;font-size:15px;margin:0 6px;font-weight:600;">进入审批 / 批准通过</a>
+                <a href="{reject_url}" style="display:inline-block;background:#f56c6c;color:#fff;padding:12px 36px;border-radius:6px;text-decoration:none;font-size:15px;margin:0 6px;font-weight:600;">进入审批 / 驳回</a>
+            </div>
+            <p style="color:#bbb;font-size:11px;text-align:center;margin:0;">请点击链接进入审批页面处理 | 物料领取看板系统</p>
+        </div>
+    </div>
+    """
+    return send_email(
+        approver.get('email', ''), subject, html,
+        module='approval',
+        siteref=str(request_info.get('siteref', '') or ''),
+        related_type='material_request',
+        related_id=request_info.get('request_id'),
+        related_key=str(request_info.get('request_id', '') or ''),
+    )
+

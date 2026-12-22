@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block title %}领用原因字典 - 物料领取看板{% endblock %}
+{% block content %}
+<div class="card shadow-sm">
+    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+        <div>
+            <h5 class="mb-0"><i class="fas fa-list-ul me-2 text-primary"></i>领用原因字典</h5>
+            <small class="text-muted">特殊领用物料申请单的「领用原因」下拉来源（kr_special_reason）</small>
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="showAddReason()">
+            <i class="fas fa-plus me-1"></i>新增
+        </button>
+    </div>
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover table-bordered align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th style="width:60px">ID</th>
+                        <th style="width:160px">编码 Code</th>
+                        <th>中文名称</th>
+                        <th>英文名称</th>
+                        <th style="width:90px">排序</th>
+                        <th style="width:90px">状态</th>
+                        <th style="width:150px" class="text-center">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="reasonTableBody">
+                    <tr><td colspan="7" class="text-center text-muted">加载中...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- 新增/编辑弹窗 -->
+<div class="modal fade" id="reasonModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="reasonModalTitle">新增领用原因</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="editReasonId">
+                <div class="mb-3">
+                    <label class="form-label">编码 Code <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" id="fReasonCode" maxlength="32" placeholder="小写字母/数字/下划线，如 test">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">中文名称 <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" id="fReasonNameZh" maxlength="64" placeholder="如 测试">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">英文名称</label>
+                    <input type="text" class="form-control" id="fReasonNameEn" maxlength="64" placeholder="可选，如 Test">
+                </div>
+                <div class="row g-3">
+                    <div class="col-6">
+                        <label class="form-label">排序（小的在前）</label>
+                        <input type="number" class="form-control" id="fReasonSortNo" value="0">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">启用</label>
+                        <select class="form-select" id="fReasonEnabled">
+                            <option value="1">启用</option>
+                            <option value="0">停用</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="saveReasonBtn">保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let reasonRows = [];
+
+function escAttr(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function loadReasons() {
+    apiGet('/api/admin/special-reasons', function (resp) {
+        reasonRows = resp.data || [];
+        const tbody = document.getElementById('reasonTableBody');
+        if (reasonRows.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">暂无数据</td></tr>';
+            return;
+        }
+        tbody.innerHTML = reasonRows.map(function (r) {
+            return '<tr>' +
+                '<td>' + r.id + '</td>' +
+                '<td><code>' + escapeHtml(r.code) + '</code></td>' +
+                '<td>' + escapeHtml(r.name_zh) + '</td>' +
+                '<td>' + escapeHtml(r.name_en || '-') + '</td>' +
+                '<td>' + r.sort_no + '</td>' +
+                '<td>' + (Number(r.enabled) === 1
+                    ? '<span class="badge bg-success">启用</span>'
+                    : '<span class="badge bg-secondary">停用</span>') + '</td>' +
+                '<td class="text-center">' +
+                    '<button class="btn btn-sm btn-outline-primary me-1" title="编辑" ' +
+                        'data-id="' + escAttr(r.id) + '" data-code="' + escAttr(r.code) + '" ' +
+                        'data-name-zh="' + escAttr(r.name_zh) + '" data-name-en="' + escAttr(r.name_en || '') + '" ' +
+                        'data-sort="' + escAttr(r.sort_no) + '" data-enabled="' + escAttr(r.enabled) + '" ' +
+                        'onclick="showEditReason(this)"><i class="fas fa-edit"></i></button>' +
+                    '<button class="btn btn-sm btn-outline-danger" title="删除" onclick="deleteReason(' + r.id + ')">' +
+                        '<i class="fas fa-trash"></i></button>' +
+                '</td></tr>';
+        }).join('');
+    }, function (err) {
+        document.getElementById('reasonTableBody').innerHTML =
+            '<tr><td colspan="7" class="text-center text-danger">' + escapeHtml(err.message || '加载失败') + '</td></tr>';
+    });
+}
+
+function showAddReason() {
+    document.getElementById('editReasonId').value = '';
+    document.getElementById('reasonModalTitle').textContent = '新增领用原因';
+    document.getElementById('fReasonCode').value = '';
+    document.getElementById('fReasonCode').readOnly = false;
+    document.getElementById('fReasonNameZh').value = '';
+    document.getElementById('fReasonNameEn').value = '';
+    document.getElementById('fReasonSortNo').value = '0';
+    document.getElementById('fReasonEnabled').value = '1';
+    new bootstrap.Modal(document.getElementById('reasonModal')).show();
+}
+
+function showEditReason(btn) {
+    const d = btn.dataset;
+    document.getElementById('editReasonId').value = d.id;
+    document.getElementById('reasonModalTitle').textContent = '编辑领用原因';
+    document.getElementById('fReasonCode').value = d.code;
+    document.getElementById('fReasonCode').readOnly = false;
+    document.getElementById('fReasonNameZh').value = d.nameZh;
+    document.getElementById('fReasonNameEn').value = d.nameEn || '';
+    document.getElementById('fReasonSortNo').value = d.sort;
+    document.getElementById('fReasonEnabled').value = String(d.enabled);
+    new bootstrap.Modal(document.getElementById('reasonModal')).show();
+}
+
+function saveReason() {
+    const id = document.getElementById('editReasonId').value;
+    const data = {
+        code: document.getElementById('fReasonCode').value.trim().toLowerCase(),
+        name_zh: document.getElementById('fReasonNameZh').value.trim(),
+        name_en: document.getElementById('fReasonNameEn').value.trim(),
+        sort_no: parseInt(document.getElementById('fReasonSortNo').value, 10) || 0,
+        enabled: parseInt(document.getElementById('fReasonEnabled').value, 10)
+    };
+    if (!data.code) { showToast('error', '请填写编码'); return; }
+    if (!data.name_zh) { showToast('error', '请填写中文名称'); return; }
+    const ok = function (resp) {
+        showToast('success', resp.message || '保存成功');
+        bootstrap.Modal.getInstance(document.getElementById('reasonModal')).hide();
+        loadReasons();
+    };
+    const fail = function (err) { showToast('error', err.message || '保存失败'); };
+    if (id) {
+        apiPut('/api/admin/special-reasons/' + id, data, ok, fail);
+    } else {
+        apiPost('/api/admin/special-reasons', data, ok, fail);
+    }
+}
+
+function deleteReason(id) {
+    if (!confirm('确定删除该领用原因吗？')) return;
+    apiDelete('/api/admin/special-reasons/' + id, function (resp) {
+        showToast('success', resp.message || '删除成功');
+        loadReasons();
+    }, function (err) {
+        showToast('error', err.message || '删除失败');
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    loadReasons();
+    document.getElementById('saveReasonBtn').addEventListener('click', saveReason);
+});
+</script>
+{% endblock %}

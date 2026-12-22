@@ -46,6 +46,8 @@ PAGES = [
      'default_roles': _REQ_ADMIN},
     {'key': 'request_minpack', 'path': '/request/minpack/new', 'name': '新建最小包装申请', 'group': '新建',
      'default_roles': _REQ_ADMIN},
+    {'key': 'request_special', 'path': '/request/special/new', 'name': '特殊领用物料申请', 'group': '新建',
+     'default_roles': _REQ_ADMIN},
     {'key': 'return_new', 'path': '/return/new', 'name': '新建退料申请', 'group': '新建',
      'default_roles': _REQ_ADMIN},
     {'key': 'wire_count', 'path': '/wire/count', 'name': '线材库存盘点', 'group': '新建',
@@ -85,6 +87,10 @@ PAGES = [
     {'key': 'admin_csi_alert', 'path': '/admin/csi-alert', 'name': '失败邮件通知', 'group': '系统管理',
      'default_roles': _ADMIN_ONLY},
     {'key': 'admin_email_log', 'path': '/admin/email-log', 'name': '邮件发送日志', 'group': '系统管理',
+     'default_roles': _ADMIN_ONLY},
+    {'key': 'admin_special_reasons', 'path': '/admin/special-reasons', 'name': '领用原因字典', 'group': '系统管理',
+     'default_roles': _ADMIN_ONLY},
+    {'key': 'admin_reason_codes', 'path': '/admin/reason-codes', 'name': 'Reason Code 维护', 'group': '系统管理',
      'default_roles': _ADMIN_ONLY},
 
     # 非菜单页面：申请详情，权限跟随新建申请
