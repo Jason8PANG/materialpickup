@@ -19,12 +19,21 @@ def kanban_page():
     return render_template('kanban.html')
 
 
+def _can_access_page(user, page_key):
+    """页面路由权限：与菜单/角色管理同一套 PAGE_MAP 判定（admin 全开）"""
+    try:
+        from app.services.permission_service import can_access_page
+        return can_access_page(user, page_key)
+    except Exception:  # 权限服务异常时不拦页面（与模板侧一致）
+        return True
+
+
 @pages.route('/request/new')
 def request_new_page():
     if not session.get('user'):
         return redirect(url_for('pages.login_page'))
     user = session['user']
-    if user['role'] not in ('requester', 'admin'):
+    if not _can_access_page(user, 'request_new'):
         return '权限不足', 403
     return render_template('request_form.html')
 
@@ -41,7 +50,7 @@ def minpack_request_page():
     if not session.get('user'):
         return redirect(url_for('pages.login_page'))
     user = session['user']
-    if user['role'] not in ('requester', 'admin'):
+    if not _can_access_page(user, 'request_minpack'):
         return '权限不足', 403
     return render_template('minpack_request_form.html')
 
@@ -52,7 +61,7 @@ def special_request_page():
     if not session.get('user'):
         return redirect(url_for('pages.login_page'))
     user = session['user']
-    if user['role'] not in ('requester', 'admin'):
+    if not _can_access_page(user, 'request_special'):
         return '权限不足', 403
     return render_template('special_request_form.html', special_mode='issue')
 
@@ -63,7 +72,7 @@ def special_return_request_page():
     if not session.get('user'):
         return redirect(url_for('pages.login_page'))
     user = session['user']
-    if user['role'] not in ('requester', 'admin'):
+    if not _can_access_page(user, 'request_special_return'):
         return '权限不足', 403
     return render_template('special_request_form.html', special_mode='return')
 
