@@ -358,6 +358,25 @@ def get_request(request_id):
             _v = actual_map.get((_kind, _it['id']))
             _it['actual_qty'] = round(_v, 4) if _v is not None else None
 
+        # 每行关联的批次/发放记录（kr_request_item_lot）：
+        # 非 lot 跟踪物料的实际发放记录即 lot_no 为 None 的那一行（loc=所选库位, qty=发放数量）
+        lots_map = {}
+        if items:
+            cursor.execute(
+                "SELECT id, item_id, lot_no, qty, loc FROM kr_request_item_lot "
+                "WHERE request_id = %s ORDER BY id",
+                (request_id,)
+            )
+            for lr in (cursor.fetchall() or []):
+                lots_map.setdefault(lr.get('item_id'), []).append({
+                    'id': lr.get('id'),
+                    'lot_no': lr.get('lot_no'),
+                    'qty': float(lr['qty']) if lr.get('qty') is not None else None,
+                    'loc': lr.get('loc'),
+                })
+        for _it in items:
+            _it['lots'] = lots_map.get(_it['id'], [])
+
         # 获取操作日志
         cursor.execute(
             "SELECT * FROM kr_operation_log WHERE request_id = %s ORDER BY created_at",

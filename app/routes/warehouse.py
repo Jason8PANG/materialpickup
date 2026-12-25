@@ -7,7 +7,8 @@ from app.services.csi_interface import (
     enqueue_qty_move, enqueue_reverse_qty_move, enqueue_special_misc,
     cancel_special_misc, CsiAlreadyPostedError,
 )
-from app.services.csi_service import CSIClient
+from app.services.csi_service import CSIClient, is_usable_source_loc
+from app.services.csi_interface import _is_ab_part
 from app.services.email_service import send_special_prep_email
 from app.services.special_issue_service import is_special_type, SPECIAL_CSI_API
 from app.utils import WhereBuilder, is_en
@@ -902,7 +903,7 @@ def _lots_payload(cursor, request_id, item_id, item):
     """读取某明细行的批次列表并计算合计/缺量提示"""
     cursor.execute(
         "SELECT id, lot_no, qty, loc FROM kr_request_item_lot "
-        "WHERE request_id = %s AND item_id = %s ORDER BY id",
+        "WHERE request_id = %s AND item_id = %s AND lot_no IS NOT NULL ORDER BY id",
         (request_id, item_id)
     )
     rows = cursor.fetchall()
@@ -1074,6 +1075,191 @@ def delete_item_lot(request_id, item_id, lot_id):
         cursor.close()
     payload['message'] = '批次已删除'
     return jsonify(payload)
+
+
+# ========== 非 lot 跟踪物料：实际发放维护（库位 + 数量） ==========
+# 复用 kr_request_item_lot 存一行 lot_no=NULL, loc=所选库位, qty=发放数量；
+# 完成备料时 csi_interface._lot_rows 将其生成 sl-qty-move（lot=NULL，
+# from_location=所选库位 → Floor-Core）。
+
+NON_LOT_MAX_QTY = 9999999999.99
+
+
+def _parse_dispatch_payload(data):
+    """校验库位/发放数量，返回 (loc, qty, err_msg)。"""
+    loc = str(data.get('loc') or '').strip()
+    if not loc:
+        return None, None, ('请选择发放库位' if not is_en() else 'Please select a location')
+    if len(loc) > 128:
+        return None, None, ('库位长度不能超过 128 个字符' if not is_en() else 'Location is too long')
+    if not is_usable_source_loc(loc):
+        return None, None, (
+            f'库位 {loc} 不可作为发放源库位（车间在制/非净值库位）' if not is_en()
+            else f'Location {loc} cannot be used as dispatch source'
+        )
+
+    raw_qty = data.get('qty')
+    if raw_qty is None or str(raw_qty).strip() == '':
+        return None, None, ('发放数量不能为空' if not is_en() else 'Quantity is required')
+    try:
+        qty = float(raw_qty)
+    except (TypeError, ValueError):
+        return None, None, ('发放数量必须为数字' if not is_en() else 'Quantity must be a number')
+    if qty <= 0:
+        return None, None, ('发放数量必须大于 0' if not is_en() else 'Quantity must be greater than 0')
+    if qty > NON_LOT_MAX_QTY:
+        return None, None, ('发放数量超出允许范围' if not is_en() else 'Quantity out of range')
+    return loc, round(qty, 4), None
+
+
+def _dispatch_row_dict(row):
+    return {
+        'id': row['id'],
+        'loc': row.get('loc'),
+        'qty': float(row['qty']) if row.get('qty') is not None else None,
+    }
+
+
+@warehouse_bp.route('/api/requests/<int:request_id>/items/<int:item_id>/non-lot-dispatch',
+                   methods=['GET'])
+def get_non_lot_dispatch(request_id, item_id):
+    """查询明细行的 lot 跟踪标记 + 已维护的实际发放（库位/数量）。"""
+    user, err_resp, err_code = check_warehouse_or_admin()
+    if err_resp:
+        return err_resp, err_code
+
+    with get_db_connection() as db:
+        cursor = db.cursor()
+        req, item, err = _check_request_item(cursor, request_id, item_id, user)
+        if err:
+            cursor.close()
+            return err[0], err[1]
+        try:
+            tracked = CSIClient(
+                siteref=str(req.get('siteref') or '').strip() or '310'
+            ).is_lot_tracked(item['part_number'])
+        except Exception:  # noqa: BLE001 - 判定失败按未知处理（前端保持批次维护入口）
+            tracked = None
+        cursor.execute(
+            "SELECT id, qty, loc FROM kr_request_item_lot "
+            "WHERE request_id = %s AND item_id = %s AND lot_no IS NULL ORDER BY id",
+            (request_id, item_id)
+        )
+        rows = cursor.fetchall() or []
+        cursor.close()
+
+    data = _dispatch_row_dict(rows[0]) if rows else None
+    return jsonify({'success': True, 'lot_tracked': tracked, 'data': data})
+
+
+@warehouse_bp.route('/api/requests/<int:request_id>/items/<int:item_id>/non-lot-dispatch',
+                   methods=['POST'])
+def save_non_lot_dispatch(request_id, item_id):
+    """非 lot 跟踪物料维护实际发放：所选库位 + 发放数量（upsert 一行 lot_no=NULL）。"""
+    user, err_resp, err_code = check_warehouse_or_admin()
+    if err_resp:
+        return err_resp, err_code
+
+    data = request.get_json(silent=True) or {}
+    loc, qty, err_msg = _parse_dispatch_payload(data)
+    if err_msg:
+        return jsonify({'success': False, 'message': err_msg}), 400
+
+    with get_db_connection() as db:
+        cursor = db.cursor()
+        req, item, err = _check_request_item(cursor, request_id, item_id, user)
+        if err:
+            cursor.close()
+            return err[0], err[1]
+
+        part_number = item['part_number']
+        if _is_ab_part(part_number):
+            cursor.close()
+            return jsonify({'success': False, 'message': (
+                f'物料 {part_number} 为 A/B 卷标物料，请维护卷标' if not is_en()
+                else f'{part_number} is an A/B coil material, please maintain coils'
+            )}), 400
+
+        siteref = str(req.get('siteref') or '').strip() or '310'
+        client = CSIClient(siteref=siteref)
+        try:
+            tracked = client.is_lot_tracked(part_number)
+        except Exception:  # noqa: BLE001
+            tracked = None
+        if tracked is True:
+            cursor.close()
+            return jsonify({'success': False, 'message': (
+                f'物料 {part_number} 为批次(Lot)跟踪物料，请使用批次维护' if not is_en()
+                else f'{part_number} is lot-tracked, please use lot maintenance'
+            )}), 400
+        if tracked is not False:
+            cursor.close()
+            return jsonify({'success': False, 'message': (
+                f'无法确认物料 {part_number} 是否批次跟踪（CSI 查询失败），请稍后重试' if not is_en()
+                else f'Unable to confirm lot tracking for {part_number} (CSI query failed)'
+            )}), 400
+
+        # 发放数量不得超过该库位可用库存（CSI SLItemLocs，口径同 /api/validate/part-stock）
+        try:
+            inventory = client.get_inventory(part_number) or []
+        except Exception:  # noqa: BLE001
+            inventory = []
+        avail = 0.0
+        for inv in inventory:
+            inv_loc = str(inv.get('Loc') or '').strip()
+            if inv_loc.lower() != loc.lower() or not is_usable_source_loc(inv_loc):
+                continue
+            try:
+                avail += float(inv.get('QtyOnHand') or 0)
+            except (TypeError, ValueError):
+                pass
+        avail = round(avail, 4)
+        if avail <= 0:
+            cursor.close()
+            return jsonify({'success': False, 'message': (
+                f'库位 {loc} 无可用库存（物料 {part_number}）' if not is_en()
+                else f'Location {loc} has no available stock for {part_number}'
+            )}), 400
+        if qty > avail + 1e-9:
+            cursor.close()
+            return jsonify({'success': False, 'message': (
+                f'发放数量 {_fmt_qty(qty)} 超过库位 {loc} 可用库存 {_fmt_qty(avail)}' if not is_en()
+                else f'Quantity {_fmt_qty(qty)} exceeds available stock {_fmt_qty(avail)} at {loc}'
+            )}), 400
+
+        cursor.execute(
+            "SELECT id FROM kr_request_item_lot "
+            "WHERE request_id = %s AND item_id = %s AND lot_no IS NULL ORDER BY id",
+            (request_id, item_id)
+        )
+        existing = cursor.fetchall() or []
+        if existing:
+            dispatch_id = existing[0]['id']
+            cursor.execute(
+                "UPDATE kr_request_item_lot SET qty = %s, loc = %s, siteref = %s "
+                "WHERE id = %s",
+                (qty, loc, req.get('siteref'), dispatch_id)
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO kr_request_item_lot (request_id, item_id, lot_no, qty, siteref, loc) "
+                "VALUES (%s, %s, NULL, %s, %s, %s)",
+                (request_id, item_id, qty, req.get('siteref'), loc)
+            )
+            dispatch_id = cursor.lastrowid
+
+        add_log(cursor, request_id, user['username'], 'NON_LOT_DISPATCH',
+                f"明细行 {item_id} 非 lot 物料实际发放：库位 {loc} 数量 {_fmt_qty(qty)}",
+                request.remote_addr)
+        db.commit()
+        cursor.close()
+
+    return jsonify({
+        'success': True,
+        'id': dispatch_id,
+        'data': {'id': dispatch_id, 'loc': loc, 'qty': qty},
+        'message': '实际发放已保存' if not is_en() else 'Dispatch saved',
+    })
 
 
 @warehouse_bp.route('/api/requests/pending', methods=['GET'])

@@ -409,6 +409,43 @@
                 </div>
             </div>
 
+            <!-- 非 lot 跟踪物料：实际发放维护（库位 + 数量） -->
+            <div class="modal fade" id="nonLotDispatchModal" tabindex="-1">
+                <div class="modal-dialog modal-dialog-centered">
+                    <div class="modal-content">
+                        <div class="modal-header">
+                            <h5 class="modal-title">
+                                <i class="fas fa-layer-group me-2 text-success"></i><span>实际发放维护</span>
+                                <span class="text-muted small ms-1" id="nonLotTitle"></span>
+                            </h5>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                        </div>
+                        <div class="modal-body">
+                            <div class="mb-3">
+                                <label class="form-label small text-muted mb-1">发放库位</label>
+                                <select class="form-select form-select-sm" id="nonLotLoc" onchange="onNonLotLocChange()">
+                                    <option value="">加载中...</option>
+                                </select>
+                                <div class="form-text" id="nonLotLocHint">选择库位后显示该库位可用库存</div>
+                            </div>
+                            <div class="mb-2">
+                                <label class="form-label small text-muted mb-1">发放数量 <span id="nonLotUnit"></span></label>
+                                <input type="number" class="form-control form-control-sm" id="nonLotQty" step="0.0001" min="0" placeholder="0">
+                                <div class="form-text" id="nonLotReqHint"></div>
+                            </div>
+                            <div class="alert alert-danger py-2 small d-none" id="nonLotError"></div>
+                            <div class="alert alert-info py-2 small d-none" id="nonLotSavedInfo"></div>
+                        </div>
+                        <div class="modal-footer">
+                            <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                            <button type="button" class="btn btn-primary btn-sm" id="nonLotSaveBtn" onclick="saveNonLotDispatch()">
+                                <i class="fas fa-save me-1"></i>保存
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <!-- 出库登记(issue) 业务未使用，2026-10-18 隐藏入口，代码保留 -->
             <!-- 出库消耗登记弹窗（线卷全库存管理，1 组折叠面板，文档 4.4）
                  入口按钮已隐藏：renderActions(main.js) 不再生成 outbound_register 按钮，
@@ -537,6 +574,7 @@ function loadRequestDetail() {
         document.getElementById('detailLoading').classList.add('d-none');
         document.getElementById('detailContent').classList.remove('d-none');
         window.__currentRequestType = resp.request.request_type || '';
+        window.__currentRequestSiteref = resp.request.siteref || '';
         renderDetail(resp.request, resp.logs);
         if (resp.request.request_type === 'return') {
             // 退料单只有退料清单，隐藏「物料明细」标题与表格
@@ -819,7 +857,8 @@ function renderItems(items) {
         } else {
             batchCell = `
                 <div class="d-flex gap-1 align-items-center">
-                    <button class="btn btn-sm btn-outline-primary" onclick="openItemLotsModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="维护批次（批号+数量，可多条）"><i class="fas fa-layer-group"></i></button>
+                    <button class="btn btn-sm btn-outline-primary" id="lot_btn_${item.id}" onclick="openItemLotsModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="维护批次（批号+数量，可多条）"><i class="fas fa-layer-group"></i></button>
+                    <button class="btn btn-sm btn-outline-success d-none" id="nonlot_btn_${item.id}" onclick="openNonLotDispatchModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="维护实际发放（库位+数量）"><i class="fas fa-layer-group"></i></button>
                     <button class="btn btn-sm btn-outline-secondary" disabled title="非 A/B 料无需维护卷标"><i class="fas fa-tags"></i></button>
                     <span class="text-muted small" id="lot_summary_${item.id}">-</span>
                     <span class="d-none" id="lot_old_batch_${item.id}" data-old="${escapeHtml(item.batch_no || '')}"></span>
@@ -848,8 +887,9 @@ function renderItems(items) {
         `;
         tbody.appendChild(tr);
 
-        // 非 A/B 行：惰性加载批次摘要（失败静默，不打断明细渲染）
-        if (!coilIsAB) refreshLotSummary(item.id, REQUEST_ID);
+        // 非 A/B 行：先判定是否 lot 跟踪物料 —— 非 lot 跟踪显示「实际发放」入口，
+        // 其余按原逻辑惰性加载批次摘要（失败静默，不打断明细渲染）
+        if (!coilIsAB) refreshNonLotDispatch(item.id, REQUEST_ID);
     });
 }
 
@@ -1286,6 +1326,173 @@ function refreshLotSummary(itemId, requestId) {
             el.title = resp.short ? __('lots.short_alert') : '';
         },
         function () { /* 静默：摘要失败不影响明细展示 */ }
+    );
+}
+
+/* ========== 非 lot 跟踪物料：实际发放维护（库位 + 数量） ========== */
+var _nonLotDispatch = {};   // itemId -> {id, loc, qty}
+var _nonLotCtx = null;      // {itemId, partNumber, qty, requestId, unit, locs}
+
+function refreshNonLotDispatch(itemId, requestId) {
+    apiGet('/api/requests/' + requestId + '/items/' + itemId + '/non-lot-dispatch',
+        function (resp) {
+            if (resp && resp.lot_tracked === false) {
+                // 非 lot 跟踪物料：隐藏批次维护按钮，改显示「实际发放」图标
+                var lotBtn = document.getElementById('lot_btn_' + itemId);
+                if (lotBtn) lotBtn.classList.add('d-none');
+                var btn = document.getElementById('nonlot_btn_' + itemId);
+                if (btn) {
+                    btn.classList.remove('d-none');
+                    if (resp.data) btn.className = 'btn btn-sm btn-success';
+                }
+                _nonLotDispatch[itemId] = resp.data || null;
+                updateNonLotSummary(itemId);
+            } else {
+                // lot 跟踪物料 / 判定未知：保持原批次维护入口
+                refreshLotSummary(itemId, requestId);
+            }
+        },
+        function () { refreshLotSummary(itemId, requestId); }
+    );
+}
+
+function updateNonLotSummary(itemId) {
+    var el = document.getElementById('lot_summary_' + itemId);
+    if (!el) return;
+    var d = _nonLotDispatch[itemId];
+    el.className = 'small ' + ((d && d.loc) ? 'text-success' : 'text-muted');
+    if (d && d.loc) {
+        el.textContent = d.loc + ' / ' + d.qty;
+        el.title = '实际发放：库位 ' + d.loc + '，数量 ' + d.qty;
+    } else {
+        el.textContent = '-';
+        el.title = '未维护实际发放（库位+数量）';
+    }
+}
+
+function openNonLotDispatchModal(itemId, partNumber, qty, requestId, unit) {
+    _nonLotCtx = {
+        itemId: itemId, partNumber: partNumber, qty: parseFloat(qty) || 0,
+        requestId: requestId, unit: unit || '', locs: []
+    };
+    var saved = _nonLotDispatch[itemId] || null;
+    document.getElementById('nonLotTitle').textContent = '- ' + partNumber;
+    document.getElementById('nonLotUnit').textContent = unit ? '(' + unit + ')' : '';
+    document.getElementById('nonLotReqHint').textContent = '申请数量: ' + qty;
+    var errEl = document.getElementById('nonLotError');
+    errEl.classList.add('d-none');
+    errEl.textContent = '';
+    var savedEl = document.getElementById('nonLotSavedInfo');
+    if (saved && saved.loc) {
+        savedEl.textContent = '当前已维护：库位 ' + saved.loc + '，数量 ' + saved.qty;
+        savedEl.classList.remove('d-none');
+    } else {
+        savedEl.classList.add('d-none');
+    }
+    document.getElementById('nonLotQty').value = (saved && saved.qty != null) ? saved.qty : qty;
+    var sel = document.getElementById('nonLotLoc');
+    sel.innerHTML = '<option value="">加载中...</option>';
+    sel.disabled = true;
+    document.getElementById('nonLotLocHint').textContent = '加载库位库存中...';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('nonLotDispatchModal')).show();
+    loadNonLotLocations(saved ? saved.loc : '');
+}
+
+function loadNonLotLocations(preferLoc) {
+    if (!_nonLotCtx) return;
+    var url = '/api/validate/part-stock?part_number=' + encodeURIComponent(_nonLotCtx.partNumber);
+    if (window.__currentRequestSiteref) url += '&siteref=' + encodeURIComponent(window.__currentRequestSiteref);
+    fetch(url).then(function (r) { return r.json(); }).then(function (resp) {
+        if (!_nonLotCtx) return;
+        var sel = document.getElementById('nonLotLoc');
+        _nonLotCtx.locs = (resp && resp.success && resp.data && resp.data.location_list) ? resp.data.location_list : [];
+        if (!_nonLotCtx.locs.length) {
+            sel.innerHTML = '<option value="">无可用库位库存</option>';
+            sel.disabled = true;
+            document.getElementById('nonLotLocHint').textContent = '未查询到该物料可用库位库存';
+            return;
+        }
+        sel.innerHTML = '<option value="">请选择库位</option>' + _nonLotCtx.locs.map(function (l) {
+            return '<option value="' + escapeHtml(l.loc) + '">' + escapeHtml(l.loc) + ' (' + l.qty + ')</option>';
+        }).join('');
+        sel.disabled = false;
+        if (preferLoc) {
+            var found = _nonLotCtx.locs.some(function (l) {
+                return String(l.loc).toLowerCase() === String(preferLoc).toLowerCase();
+            });
+            if (!found) {
+                var opt = document.createElement('option');
+                opt.value = preferLoc;
+                opt.textContent = preferLoc + ' (0)';
+                sel.insertBefore(opt, sel.options[1] || null);
+            }
+            sel.value = preferLoc;
+        }
+        onNonLotLocChange();
+    }).catch(function (err) {
+        var sel = document.getElementById('nonLotLoc');
+        sel.innerHTML = '<option value="">库存查询失败</option>';
+        sel.disabled = true;
+        document.getElementById('nonLotLocHint').textContent =
+            '库位库存查询失败: ' + (err && err.message ? err.message : '');
+    });
+}
+
+function onNonLotLocChange() {
+    if (!_nonLotCtx) return;
+    var loc = document.getElementById('nonLotLoc').value;
+    var hint = document.getElementById('nonLotLocHint');
+    var hit = null;
+    (_nonLotCtx.locs || []).forEach(function (l) {
+        if (String(l.loc).toLowerCase() === String(loc).toLowerCase()) hit = l;
+    });
+    if (!loc || !hit) {
+        hint.textContent = '选择库位后显示该库位可用库存';
+        return;
+    }
+    hint.textContent = '该库位可用库存: ' + hit.qty + (_nonLotCtx.unit ? ' ' + _nonLotCtx.unit : '');
+    var qtyEl = document.getElementById('nonLotQty');
+    var cur = parseFloat(qtyEl.value);
+    if (!qtyEl.value || isNaN(cur)) {
+        qtyEl.value = Math.min(_nonLotCtx.qty, hit.qty);
+    } else if (cur > hit.qty) {
+        qtyEl.value = hit.qty;
+    }
+}
+
+function saveNonLotDispatch() {
+    if (!_nonLotCtx) return;
+    var errEl = document.getElementById('nonLotError');
+    function showErr(msg) {
+        errEl.textContent = msg;
+        errEl.classList.remove('d-none');
+        showToast('error', msg);
+    }
+    errEl.classList.add('d-none');
+    var loc = document.getElementById('nonLotLoc').value;
+    var qtyVal = document.getElementById('nonLotQty').value;
+    var qty = parseFloat(qtyVal);
+    if (!loc) { showErr('请选择发放库位'); return; }
+    if (qtyVal === '' || isNaN(qty) || qty <= 0) { showErr('请输入大于 0 的发放数量'); return; }
+    var btn = document.getElementById('nonLotSaveBtn');
+    btn.disabled = true;
+    var ctx = _nonLotCtx;
+    apiPost('/api/requests/' + ctx.requestId + '/items/' + ctx.itemId + '/non-lot-dispatch',
+        {loc: loc, qty: qty},
+        function (resp) {
+            btn.disabled = false;
+            var data = resp.data || {loc: loc, qty: qty};
+            _nonLotDispatch[ctx.itemId] = data;
+            updateNonLotSummary(ctx.itemId);
+            var b = document.getElementById('nonlot_btn_' + ctx.itemId);
+            if (b) b.className = 'btn btn-sm btn-success';
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('nonLotDispatchModal')).hide();
+            showToast('success', (resp.message || '实际发放已保存') + '：' + data.loc + ' / ' + data.qty);
+        },
+        function (err) {
+            btn.disabled = false;
+            showErr((err && err.message) || '保存失败');
+        }
     );
 }
 

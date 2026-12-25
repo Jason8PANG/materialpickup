@@ -17,6 +17,8 @@
 粒度：按「卷标 / 批次」拆行
   - A/B 料：kr_wire_coil 每个未软删卷标一行（coil_id 有值、lot_id 为 NULL）
   - 非 A/B 料：kr_request_item_lot 每条批次一行（lot_id 有值、coil_id 为 NULL）
+  - 非 lot 跟踪物料的实际发放记录（lot_no 为 NULL 的 kr_request_item_lot 行）：
+    同样一行，lot 传 NULL（from_location 取所选库位 → Floor-Core）
   - 非 A/B 料既无卷标也无批次：只记 warning，不阻断完成备料（批次为可选维护）
 
 单号规则（平台按 traceId + site + documentNumber 幂等，同单多行必须不同号）：
@@ -189,17 +191,20 @@ def _lot_rows(cursor, request_id, item):
     lot_records = cursor.fetchall()
     rows = []
     for lot in lot_records:
-        lot_no = lot.get('lot_no')
-        if not lot_no or lot.get('id') is None:
-            # 兜底：无批号/无主键的行不写
+        lot_id = lot.get('id')
+        if lot_id is None:
+            # 兜底：无主键的行不写
             continue
+        # 批号为空 = 非 lot 跟踪物料的实际发放记录（lot_no=NULL）→ 同样生成
+        # sl-qty-move，lot 传 NULL（CSI 按非批号跟踪物料处理）
+        lot_no = (lot.get('lot_no') or '').strip() or None
         rows.append({
             'item': item.get('part_number'),
             'lot': lot_no,
             'quantity': lot.get('qty'),
             'um': item.get('unit'),
             'coil_id': None,
-            'lot_id': lot['id'],
+            'lot_id': lot_id,
             'item_id': item['id'],
             'job_order': _job_order(item),
             # 同上：本地批次库位仅作快照，且必须过 is_usable_source_loc（拒绝 floor*/非净值）
