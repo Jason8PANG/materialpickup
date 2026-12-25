@@ -818,6 +818,11 @@ def update_item_batch_no(request_id, item_id):
             cursor.close()
             return err[0], err[1]
 
+        err_ro = _completed_lot_readonly(_req)
+        if err_ro:
+            cursor.close()
+            return err_ro, 400
+
         cursor.execute(
             "UPDATE kr_request_item SET batch_no = %s WHERE id = %s AND request_id = %s",
             (batch_no if batch_no else None, item_id, request_id)
@@ -856,6 +861,19 @@ def _check_request_item(cursor, request_id, item_id, user):
     if not item:
         return None, None, (jsonify({'success': False, 'message': '明细行不存在'}), 404)
     return req, item, None
+
+
+def _completed_lot_readonly(req):
+    """已完成（completed）申请单：批次/发放信息只读，禁止新增/修改/删除。
+
+    返回 400 响应（已 jsonify），可继续则返回 None。
+    """
+    if str((req or {}).get('status') or '').strip() == 'completed':
+        if is_en():
+            return jsonify({'success': False,
+                            'message': 'Completed request: lot information is read-only (view only)'})
+        return jsonify({'success': False, 'message': '申请单已完成，批次信息只能查看，不能修改或新增'})
+    return None
 
 
 def _parse_lot_payload(data):
@@ -966,6 +984,11 @@ def create_item_lot(request_id, item_id):
             cursor.close()
             return err[0], err[1]
 
+        err_ro = _completed_lot_readonly(req)
+        if err_ro:
+            cursor.close()
+            return err_ro, 400
+
         if not loc:
             loc = _resolve_lot_loc(req['siteref'], item['part_number'], lot_no)
 
@@ -1008,6 +1031,11 @@ def update_item_lot(request_id, item_id, lot_id):
         if err:
             cursor.close()
             return err[0], err[1]
+
+        err_ro = _completed_lot_readonly(req)
+        if err_ro:
+            cursor.close()
+            return err_ro, 400
 
         cursor.execute(
             "SELECT id, lot_no, loc FROM kr_request_item_lot "
@@ -1056,6 +1084,11 @@ def delete_item_lot(request_id, item_id, lot_id):
         if err:
             cursor.close()
             return err[0], err[1]
+
+        err_ro = _completed_lot_readonly(req)
+        if err_ro:
+            cursor.close()
+            return err_ro, 400
 
         cursor.execute(
             "SELECT lot_no, qty FROM kr_request_item_lot "
@@ -1177,6 +1210,11 @@ def save_non_lot_dispatch(request_id, item_id):
         if err:
             cursor.close()
             return err[0], err[1]
+
+        err_ro = _completed_lot_readonly(req)
+        if err_ro:
+            cursor.close()
+            return err_ro, 400
 
         part_number = item['part_number']
         siteref = str(req.get('siteref') or '').strip() or '310'

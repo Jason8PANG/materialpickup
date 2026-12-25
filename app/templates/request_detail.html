@@ -357,6 +357,9 @@
                         </div>
                         <div class="modal-body">
                             <div id="itemLotsOldBatch" class="text-muted small mb-2 d-none"></div>
+                            <div id="itemLotsReadonlyHint" class="alert alert-secondary py-2 small d-none">
+                                <i class="fas fa-lock me-1"></i>申请单已完成，批次信息只读（不能新增或修改）
+                            </div>
                             <div class="table-responsive">
                                 <table class="table table-bordered table-sm table-hover mb-2">
                                     <thead class="table-light">
@@ -373,7 +376,7 @@
                             <div id="itemLotsShortAlert" class="alert alert-warning py-2 small d-none">
                                 <i class="fas fa-exclamation-triangle me-1"></i><span data-i18n="lots.short_alert">批次数量合计不足申请数量（仅提示，不阻断保存）</span>
                             </div>
-                            <div class="row g-2 align-items-end mt-2">
+                            <div class="row g-2 align-items-end mt-2" id="itemLotAddRow">
                                 <div class="col-md-4">
                                     <label class="small text-muted" data-i18n="lots.lot_no">批号</label>
                                     <input type="text" class="form-control form-control-sm" id="itemLotNo" maxlength="64"
@@ -575,6 +578,7 @@ function loadRequestDetail() {
         document.getElementById('detailContent').classList.remove('d-none');
         window.__currentRequestType = resp.request.request_type || '';
         window.__currentRequestSiteref = resp.request.siteref || '';
+        window.__currentRequestStatus = resp.request.status || '';
         window.__currentCoilManaged = resp.request.coil_managed !== false;   // 本站点是否启用 A/B 卷标管理
         renderDetail(resp.request, resp.logs);
         if (resp.request.request_type === 'return') {
@@ -813,6 +817,7 @@ function renderItems(items) {
     items.forEach(function (item, i) {
         const tr = document.createElement('tr');
         const coilIsAB = isABPart(item.part_number) && window.__currentCoilManaged !== false;
+        const isCompleted = window.__currentRequestStatus === 'completed';
 
         /* 实际发料：A/B 料=卷标长度合计，非 A/B 料=批次数量合计（后端 actual_qty）
            实际发料 < 申请数量 → 红色 + title 提示差额；无记录（null）显示 '-' 不标红 */
@@ -858,8 +863,8 @@ function renderItems(items) {
         } else {
             batchCell = `
                 <div class="d-flex gap-1 align-items-center">
-                    <button class="btn btn-sm btn-outline-primary" id="lot_btn_${item.id}" onclick="openItemLotsModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="维护批次（批号+数量，可多条）"><i class="fas fa-layer-group"></i></button>
-                    <button class="btn btn-sm btn-outline-success d-none" id="nonlot_btn_${item.id}" onclick="openNonLotDispatchModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="维护实际发放（库位+数量）"><i class="fas fa-layer-group"></i></button>
+                    <button class="btn btn-sm btn-outline-primary" id="lot_btn_${item.id}" onclick="openItemLotsModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="${isCompleted ? '查看批次（已完成，只读）' : '维护批次（批号+数量，可多条）'}"><i class="fas fa-layer-group"></i></button>
+                    <button class="btn btn-sm btn-outline-success d-none" id="nonlot_btn_${item.id}" onclick="openNonLotDispatchModal(${item.id}, '${escapeHtml(item.part_number)}', ${item.quantity}, ${REQUEST_ID}, '${escapeHtml(item.unit || '').replace(/'/g, '&#39;')}')" title="${isCompleted ? '查看实际发放（已完成，只读）' : '维护实际发放（库位+数量）'}"><i class="fas fa-layer-group"></i></button>
                     <button class="btn btn-sm btn-outline-secondary" disabled title="非 A/B 料无需维护卷标"><i class="fas fa-tags"></i></button>
                     <span class="text-muted small" id="lot_summary_${item.id}">-</span>
                     <span class="d-none" id="lot_old_batch_${item.id}" data-old="${escapeHtml(item.batch_no || '')}"></span>
@@ -939,6 +944,7 @@ function autoFillBatch(itemId, requestId, partNumber, qtyNeeded) {
 }
 
 /* ========== 非 A/B 料：批次分配（多条「批号 + 数量」） ========== */
+var _lotReadonly = false;  // 已完成申请单：批次弹窗只读
 var _lotCtx = null;        // {itemId, partNumber, qty, requestId, unit}
 var _lotData = [];         // 当前行批次列表 [{id, lot_no, qty}]
 var _lotTotals = {total: 0, required: 0, short: false};
@@ -949,6 +955,11 @@ function openItemLotsModal(itemId, partNumber, qty, requestId, unit) {
     _lotCtx = {itemId: itemId, partNumber: partNumber, qty: qty, requestId: requestId, unit: unit || ''};
     _lotData = [];
     _editingLotId = null;
+    _lotReadonly = (window.__currentRequestStatus === 'completed');
+    var _addRowEl = document.getElementById('itemLotAddRow');
+    if (_addRowEl) _addRowEl.classList.toggle('d-none', _lotReadonly);
+    var _roHintEl = document.getElementById('itemLotsReadonlyHint');
+    if (_roHintEl) _roHintEl.classList.toggle('d-none', !_lotReadonly);
     clearLotOnhandCache();
     document.getElementById('itemLotsTitle').textContent =
         '- ' + partNumber + '（申请 ' + qty + '）';
@@ -1007,7 +1018,7 @@ function renderLotRows() {
             __('lots.empty') + '</td></tr>';
     } else {
         tbody.innerHTML = _lotData.map(function (lot) {
-            if (_editingLotId === lot.id) {
+            if (!_lotReadonly && _editingLotId === lot.id) {
                 return '<tr>' +
                     '<td><input type="text" class="form-control form-control-sm" id="lot_edit_no_' + lot.id + '" value="' + escapeHtml(lot.lot_no) + '" onblur="validateEditItemLotNo(' + lot.id + ')"></td>' +
                     '<td>' + escapeHtml(lot.loc || '-') + '</td>' +
@@ -1017,14 +1028,15 @@ function renderLotRows() {
                     '<button class="btn btn-sm btn-secondary" onclick="cancelEditItemLot()" title="取消"><i class="fas fa-times"></i></button>' +
                     '</td></tr>';
             }
+            var lotOps = _lotReadonly
+                ? '<span class="text-muted">-</span>'
+                : '<button class="btn btn-sm btn-outline-primary" onclick="editItemLot(' + lot.id + ', \'' + escapeHtml(lot.lot_no).replace(/'/g, '&#39;') + '\', ' + lot.qty + ')" title="编辑"><i class="fas fa-edit"></i></button> ' +
+                  '<button class="btn btn-sm btn-outline-danger" onclick="deleteItemLot(' + lot.id + ')" title="删除"><i class="fas fa-trash"></i></button>';
             return '<tr>' +
                 '<td>' + escapeHtml(lot.lot_no) + '</td>' +
                 '<td>' + escapeHtml(lot.loc || '-') + '</td>' +
                 '<td class="text-end">' + lot.qty + '</td>' +
-                '<td class="text-nowrap">' +
-                '<button class="btn btn-sm btn-outline-primary" onclick="editItemLot(' + lot.id + ', \'' + escapeHtml(lot.lot_no).replace(/'/g, '&#39;') + '\', ' + lot.qty + ')" title="编辑"><i class="fas fa-edit"></i></button> ' +
-                '<button class="btn btn-sm btn-outline-danger" onclick="deleteItemLot(' + lot.id + ')" title="删除"><i class="fas fa-trash"></i></button>' +
-                '</td></tr>';
+                '<td class="text-nowrap">' + lotOps + '</td></tr>';
         }).join('');
     }
 
@@ -1377,6 +1389,11 @@ function openNonLotDispatchModal(itemId, partNumber, qty, requestId, unit) {
         requestId: requestId, unit: unit || '', locs: []
     };
     var saved = _nonLotDispatch[itemId] || null;
+    var _nlRo = (window.__currentRequestStatus === 'completed');
+    var _nlSaveBtn = document.getElementById('nonLotSaveBtn');
+    if (_nlSaveBtn) _nlSaveBtn.classList.toggle('d-none', _nlRo);
+    var _nlQtyEl = document.getElementById('nonLotQty');
+    if (_nlQtyEl) _nlQtyEl.disabled = _nlRo;
     document.getElementById('nonLotTitle').textContent = '- ' + partNumber;
     document.getElementById('nonLotUnit').textContent = unit ? '(' + unit + ')' : '';
     document.getElementById('nonLotReqHint').textContent = '申请数量: ' + qty;
@@ -1416,7 +1433,7 @@ function loadNonLotLocations(preferLoc) {
         sel.innerHTML = '<option value="">请选择库位</option>' + _nonLotCtx.locs.map(function (l) {
             return '<option value="' + escapeHtml(l.loc) + '">' + escapeHtml(l.loc) + ' (' + l.qty + ')</option>';
         }).join('');
-        sel.disabled = false;
+        sel.disabled = (window.__currentRequestStatus === 'completed');
         if (preferLoc) {
             var found = _nonLotCtx.locs.some(function (l) {
                 return String(l.loc).toLowerCase() === String(preferLoc).toLowerCase();
