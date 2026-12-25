@@ -953,7 +953,7 @@ function saveCoils(printAfter) {
     const seenReq = {};
     (coilState.request.items || []).forEach(function (it) { seenReq[it.part_number] = true; });
     for (var p in seenReq) {
-        if (isABPart(p) && !submittedParts[p]) {
+        if (isABPart(p) && window.__currentCoilManaged !== false && !submittedParts[p]) {
             showToast('error', '物料 ' + p + ' 以 A/B 开头，必须录入卷标信息');
             return;
         }

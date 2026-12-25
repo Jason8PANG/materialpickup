@@ -211,7 +211,7 @@ class TestEnqueueSpecialMisc:
             items=[{'id': 503, 'part_number': 'A123456', 'unit': 'FT'}],
             coils={503: [{'coil_id': 'C001', 'lot_no': 'LOT-C', 'coil_length': 100, 'unit': 'FT', 'loc': 'RM-C01'}]},
         )
-        n = ci.enqueue_special_misc(cursor, _req('special_issue'), _reason(), 'w')
+        n = ci.enqueue_special_misc(cursor, _req('special_issue', siteref='410'), _reason(), 'w')
         assert n == 1
         assert cursor.inserts[0]['lot'] == 'LOT-C'
         assert cursor.inserts[0]['coil_id'] == 'C001'

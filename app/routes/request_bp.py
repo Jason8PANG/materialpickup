@@ -320,7 +320,7 @@ def get_request(request_id):
         # 两表与主表的排序规则可能不同（utf8mb4_0900_ai_ci vs utf8mb4_unicode_ci），
         # 直接 JOIN 会报 Illegal mix of collations；故分两次批量查、内存按 item_id 合并，
         # 全单固定 2 条 SQL，不做逐行查询（避免 N+1）。
-        from app.services.csi_interface import _is_ab_part as _is_ab_part_local
+        from app.services.csi_interface import is_coil_part, is_coil_managed_site
         actual_map = {}
 
         def _accum(key, value):
@@ -354,7 +354,7 @@ def get_request(request_id):
                        r.get('total') if r.get('total') is not None else r.get('qty'))
 
         for _it in items:
-            _kind = 'coil' if _is_ab_part_local(_it.get('part_number')) else 'lot'
+            _kind = 'coil' if is_coil_part(_it.get('part_number'), row.get('siteref')) else 'lot'
             _v = actual_map.get((_kind, _it['id']))
             _it['actual_qty'] = round(_v, 4) if _v is not None else None
 
@@ -438,6 +438,8 @@ def get_request(request_id):
     result['approvals'] = approvals
     result['reason_info'] = reason_info
     result['reason_desc'] = (reason_info or {}).get('description') or ''
+    # 当前单据站点是否启用 A/B 卷标管理（前端据此决定 A/B 行显示卷标入口还是批次入口）
+    result['coil_managed'] = is_coil_managed_site(row.get('siteref'))
     # 计算总金额
     total_amount = 0
     for item in items:

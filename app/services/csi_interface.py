@@ -73,8 +73,24 @@ REVERSED_STATUS = 'REVERSED'
 
 
 def _is_ab_part(part_number):
-    """A/B 开头物料走卷标粒度"""
+    """A/B 开头物料（是否走卷标还要看站点：见 is_coil_part）"""
     return (part_number or '')[:1].upper() in ('A', 'B')
+
+
+def is_coil_managed_site(siteref):
+    """该站点是否启用 A/B 卷标管理（Config.COIL_MANAGEMENT_SITES，默认 410）。
+
+    siteref 为空（旧调用/测试未传）→ 按历史行为处理（True），不影响既有逻辑。
+    """
+    s = str(siteref or '').strip()
+    if not s:
+        return True
+    return s in tuple(getattr(Config, 'COIL_MANAGEMENT_SITES', ('410',)))
+
+
+def is_coil_part(part_number, siteref):
+    """该物料在该站点是否按卷标管理：A/B 开头 且 站点启用卷标管理。"""
+    return _is_ab_part(part_number) and is_coil_managed_site(siteref)
 
 
 def _job_order(item):
@@ -219,8 +235,12 @@ def _lot_rows(cursor, request_id, item):
     return rows
 
 
-def _collect_rows(cursor, request_id):
-    """按卷标/批次拆行，返回待写入的行（不含单据级公共字段）"""
+def _collect_rows(cursor, request_id, siteref=None):
+    """按卷标/批次拆行，返回待写入的行（不含单据级公共字段）。
+
+    A/B 开头物料是否走卷标由站点决定：站点启用卷标管理（COIL_MANAGEMENT_SITES）→ 卷标粒度；
+    否则（如 310/330）→ 与普通物料一样走批次（kr_request_item_lot）。
+    """
     cursor.execute(
         "SELECT id, part_number, unit, job_order FROM kr_request_item "
         "WHERE request_id = %s ORDER BY id",
@@ -228,7 +248,7 @@ def _collect_rows(cursor, request_id):
     )
     rows = []
     for item in cursor.fetchall():
-        if _is_ab_part(item.get('part_number')):
+        if is_coil_part(item.get('part_number'), siteref):
             rows.extend(_coil_rows(cursor, request_id, item))
         else:
             rows.extend(_lot_rows(cursor, request_id, item))
@@ -254,7 +274,7 @@ def enqueue_qty_move(cursor, req, username, now=None):
                        siteref, request_id)
         return 0
 
-    rows = _collect_rows(cursor, request_id)
+    rows = _collect_rows(cursor, request_id, siteref)
     if not rows:
         logger.warning('完成备料：无可同步的卷标/批次，request_id=%s', request_id)
         return 0
@@ -677,7 +697,7 @@ def enqueue_split_qty_move(cursor, split_id, coil, split_qty, to_location,
 # ====================================================================== #
 #  特殊领用 / 特殊退库：杂项发出（sl-misc-issue）/ 杂项收入（sl-misc-receipt）
 # ====================================================================== #
-def _collect_misc_rows(cursor, request_id):
+def _collect_misc_rows(cursor, request_id, siteref=None):
     """特殊单按「批次」拆行（不做卷标强制录入，A/B 料无批次时回退卷标）。
 
     返回 [{item_id, item, lot, quantity, um, loc, lot_id, coil_id}]。
@@ -710,7 +730,7 @@ def _collect_misc_rows(cursor, request_id):
                     'coil_id': None,
                 })
             continue
-        if _is_ab_part(item.get('part_number')):
+        if is_coil_part(item.get('part_number'), siteref):
             cursor.execute(
                 "SELECT coil_id, lot_no, coil_length, unit, loc FROM kr_wire_coil "
                 "WHERE request_id = %s AND item_id = %s AND is_deleted = 0 ORDER BY id",
@@ -771,7 +791,7 @@ def enqueue_special_misc(cursor, req, reason, username, now=None):
     if not account:
         raise ValueError(f'Reason Code {reason_code} 未配置科目（inventory_adjustment），无法入队')
 
-    rows = _collect_misc_rows(cursor, request_id)
+    rows = _collect_misc_rows(cursor, request_id, siteref)
     if not rows:
         raise ValueError('未维护批次，无法生成 CSI 杂项交易，请先在备料详情页维护批次')
 

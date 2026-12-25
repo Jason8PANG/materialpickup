@@ -230,6 +230,8 @@ def test_floor_loc_rejected(client, login_as_warehouse, dispatch_db, monkeypatch
 
 
 def test_ab_part_rejected(client, login_as_warehouse, dispatch_db, monkeypatch):
+    from app.config import Config
+    monkeypatch.setattr(Config, 'COIL_MANAGEMENT_SITES', ('310', '410'), raising=False)   # 310 启用卷标管理
     dispatch_db.item = {'id': 5001, 'request_id': 3015, 'part_number': 'A12345', 'quantity': 12.0}
     _patch_csi(monkeypatch, tracked=False)
     resp = client.post(URL, json={'loc': 'RM-P015-1', 'qty': 1})

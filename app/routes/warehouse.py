@@ -8,7 +8,7 @@ from app.services.csi_interface import (
     cancel_special_misc, CsiAlreadyPostedError,
 )
 from app.services.csi_service import CSIClient, is_usable_source_loc
-from app.services.csi_interface import _is_ab_part
+from app.services.csi_interface import is_coil_part, is_coil_managed_site
 from app.services.email_service import send_special_prep_email
 from app.services.special_issue_service import is_special_type, SPECIAL_CSI_API
 from app.utils import WhereBuilder, is_en
@@ -80,14 +80,10 @@ def validate_item_lots(cursor, request_id, request_type=''):
         "WHERE request_id = %s ORDER BY id",
         (request_id,)
     )
-    items = [it for it in cursor.fetchall()
-             if (it.get('part_number') or '')[:1].upper() not in ('A', 'B')
-             and (it.get('short_reason') or '').strip() == '']
-    if not items:
-        return None
+    _all_items = cursor.fetchall()
 
-    # 非 lot 跟踪物料（CSI SLItems.LotTracked=0）不需要维护批次 → 排除出校验范围。
-    # 查询失败/未知（None）按现状要求批次，不误放行。
+    # 先取站点：A/B 开头物料只有在「启用卷标管理的站点」(COIL_MANAGEMENT_SITES)
+    # 才走卷标（不要求批次）；非卷标管理站点（如 310/330）A/B 也按普通物料走批次。
     _siteref = ''
     try:
         cursor.execute("SELECT siteref FROM kr_material_request WHERE id = %s", (request_id,))
@@ -96,6 +92,15 @@ def validate_item_lots(cursor, request_id, request_type=''):
         _siteref = str(_srow.get('siteref') or '').strip()
     except Exception:  # 测试替身/异常场景：取不到站点就跳过 lot 跟踪判断，按原逻辑
         _siteref = ''
+
+    items = [it for it in _all_items
+             if not is_coil_part(it.get('part_number'), _siteref)
+             and (it.get('short_reason') or '').strip() == '']
+    if not items:
+        return None
+
+    # 非 lot 跟踪物料（CSI SLItems.LotTracked=0）不需要维护批次 → 排除出校验范围。
+    # 查询失败/未知（None）按现状要求批次，不误放行。
     if _siteref and items:
         try:
             from app.services.csi_service import CSIClient
@@ -230,7 +235,8 @@ def complete_prep(request_id):
         # 卷标按行维护校验：仅最小包装（minpack）申请单 —— A/B 开头物料的每一行
         # 都必须至少录入 1 个卷标，否则阻止完成备料（卷标录入仅对 minpack 开放）
         # 例外：已按行维护缺料原因（short_reason 非空）的 A/B 行不发卷，豁免该校验
-        if (req.get('request_type') or '') == 'minpack':
+        # 非卷标管理站点（如 310/330）的 A/B 物料走批次管理，不要求卷标
+        if (req.get('request_type') or '') == 'minpack' and is_coil_managed_site(req.get('siteref')):
             cursor.execute(
                 "SELECT id, part_number, short_reason FROM kr_request_item WHERE request_id = %s",
                 (request_id,)
@@ -1173,14 +1179,14 @@ def save_non_lot_dispatch(request_id, item_id):
             return err[0], err[1]
 
         part_number = item['part_number']
-        if _is_ab_part(part_number):
+        siteref = str(req.get('siteref') or '').strip() or '310'
+        if is_coil_part(part_number, siteref):
             cursor.close()
             return jsonify({'success': False, 'message': (
                 f'物料 {part_number} 为 A/B 卷标物料，请维护卷标' if not is_en()
                 else f'{part_number} is an A/B coil material, please maintain coils'
             )}), 400
 
-        siteref = str(req.get('siteref') or '').strip() or '310'
         client = CSIClient(siteref=siteref)
         try:
             tracked = client.is_lot_tracked(part_number)

@@ -560,7 +560,7 @@
 <script src="https://unpkg.com/jquery@3.7.1/dist/jquery.min.js"></script>
 <script src="https://unpkg.com/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="https://unpkg.com/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
-<script src="{{ url_for('static', filename='js/coil.js') }}?v=20261202a"></script>
+<script src="{{ url_for('static', filename='js/coil.js') }}?v=20261225b"></script>
 <script>
 const REQUEST_ID = {{ request_id }};
 let userRole = '{{ session.user.role }}';
@@ -575,6 +575,7 @@ function loadRequestDetail() {
         document.getElementById('detailContent').classList.remove('d-none');
         window.__currentRequestType = resp.request.request_type || '';
         window.__currentRequestSiteref = resp.request.siteref || '';
+        window.__currentCoilManaged = resp.request.coil_managed !== false;   // 本站点是否启用 A/B 卷标管理
         renderDetail(resp.request, resp.logs);
         if (resp.request.request_type === 'return') {
             // 退料单只有退料清单，隐藏「物料明细」标题与表格
@@ -811,7 +812,7 @@ function renderItems(items) {
     tbody.innerHTML = '';
     items.forEach(function (item, i) {
         const tr = document.createElement('tr');
-        const coilIsAB = isABPart(item.part_number);
+        const coilIsAB = isABPart(item.part_number) && window.__currentCoilManaged !== false;
 
         /* 实际发料：A/B 料=卷标长度合计，非 A/B 料=批次数量合计（后端 actual_qty）
            实际发料 < 申请数量 → 红色 + title 提示差额；无记录（null）显示 '-' 不标红 */

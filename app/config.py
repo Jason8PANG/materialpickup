@@ -88,6 +88,11 @@ class Config:
     # SLItems.LotTracked 查询结果进程内缓存秒数（job-issue 判断物料是否批号跟踪）
     # 卷标剩余 ≤ 该值(mm) 视为耗尽：吸收 FT↔mm 换算取整产生的零头（实测最大 0.28mm）
     COIL_EXHAUST_MM = float(os.environ.get('COIL_EXHAUST_MM', '1.0'))
+    # 启用「A/B 卷标管理」的站点（逗号分隔，默认只有 410）。
+    # 不在列表中的站点（如 310/330）：A/B 开头物料也按普通物料走批次管理，不要求卷标。
+    COIL_MANAGEMENT_SITES = tuple(
+        s.strip() for s in (os.environ.get('COIL_MANAGEMENT_SITES', '410') or '410').split(',') if s.strip()
+    )
     CSI_LOT_TRACKED_TTL_SECONDS = int(os.environ.get('CSI_LOT_TRACKED_TTL_SECONDS', '300') or 300)
 
     # CSI 失败记录定时邮件（每天 09:00/12:00/15:00/17:00，收件人按「站点+接口」配置在

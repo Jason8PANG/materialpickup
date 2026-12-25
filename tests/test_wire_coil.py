@@ -471,8 +471,10 @@ class TestCreateCoilsAPI:
         assert resp.status_code == 400
         assert '至少录入一行' in resp.get_json()['message']
 
-    def test_ab_part_missing_400(self, client, login_as_warehouse, mock_units):
-        """R4：A/B 开头物料未录入 → 400"""
+    def test_ab_part_missing_400(self, client, login_as_warehouse, mock_units, monkeypatch):
+        """R4：A/B 开头物料未录入 → 400（卷标管理站点 410）"""
+        from app.config import Config
+        monkeypatch.setattr(Config, 'COIL_MANAGEMENT_SITES', ('310', '410'), raising=False)
         mock_units({'W0303408': 'M'})
         resp = client.post('/api/requests/100/coils', json={'items': [self.W_ITEM]})
         assert resp.status_code == 400
@@ -481,8 +483,10 @@ class TestCreateCoilsAPI:
         assert '必须录入卷标信息' in msg
         assert ('A123456' in msg) or ('B999999' in msg)
 
-    def test_b_part_missing_400(self, client, login_as_warehouse, mock_units):
-        """R4：B 开头物料同样强制（request 100 含 B999999）"""
+    def test_b_part_missing_400(self, client, login_as_warehouse, mock_units, monkeypatch):
+        """R4：B 开头物料同样强制（request 100 含 B999999，卷标管理站点 410）"""
+        from app.config import Config
+        monkeypatch.setattr(Config, 'COIL_MANAGEMENT_SITES', ('310', '410'), raising=False)
         mock_units({'A123456': 'M', 'W0303408': 'M'})
         resp = client.post('/api/requests/100/coils', json={'items': [self.A_ITEM, self.W_ITEM]})
         assert resp.status_code == 400

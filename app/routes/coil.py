@@ -34,6 +34,7 @@ from app.services import label_print_service
 from app.services.coil_length import get_base_length
 from app.services.coil_status import refresh_coil_status
 from app.services.unit_convert import convert_from_mm
+from app.services.csi_interface import is_coil_managed_site
 from app.utils.normalize import norm_part
 
 coil_bp = Blueprint('coil', __name__)
@@ -502,7 +503,8 @@ def create_coils(request_id):
         # R4：A/B 开头物料必须至少录入一行卷标（前端已拦，后端兜底）
         #   - 批量模式（未带 item_id）：按物料校验 A/B 必须出现在本次提交中
         #   - 按行模式（带 item_id）：A/B 行完整性由完成备料接口统一校验，本接口只写本行卷标
-        if not any(p.get('item_id') is not None for p in parsed):
+        if (not any(p.get('item_id') is not None for p in parsed)
+                and is_coil_managed_site((req or {}).get('siteref'))):
             ab_parts = [p for p in req_parts if p[:1].upper() in ('A', 'B')]
             for p in ab_parts:
                 if p not in submitted_parts:
