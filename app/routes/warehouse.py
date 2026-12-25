@@ -85,6 +85,34 @@ def validate_item_lots(cursor, request_id, request_type=''):
     if not items:
         return None
 
+    # 非 lot 跟踪物料（CSI SLItems.LotTracked=0）不需要维护批次 → 排除出校验范围。
+    # 查询失败/未知（None）按现状要求批次，不误放行。
+    _siteref = ''
+    try:
+        cursor.execute("SELECT siteref FROM kr_material_request WHERE id = %s", (request_id,))
+        _srows = cursor.fetchall() or []
+        _srow = _srows[0] if _srows else {}
+        _siteref = str(_srow.get('siteref') or '').strip()
+    except Exception:  # 测试替身/异常场景：取不到站点就跳过 lot 跟踪判断，按原逻辑
+        _siteref = ''
+    if _siteref and items:
+        try:
+            from app.services.csi_service import CSIClient
+            _client = CSIClient(siteref=_siteref)
+            keep = []
+            for it in items:
+                try:
+                    if _client.is_lot_tracked(it['part_number']) is False:
+                        continue
+                except Exception:  # 单行查询异常 → 仍按需要批次处理
+                    pass
+                keep.append(it)
+            items = keep
+        except Exception as e:  # noqa: BLE001 - 查询组件异常不阻断校验
+            logger.warning('批次校验：lot 跟踪判定异常，按原逻辑继续: %s', e)
+    if not items:
+        return None
+
     placeholders = ','.join(['%s'] * len(items))
     cursor.execute(
         f"SELECT item_id, COALESCE(SUM(qty), 0) AS total_qty, "
