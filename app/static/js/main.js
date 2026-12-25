@@ -861,6 +861,7 @@ function renderMappingTable(data) {
     };
     const siteLabels = {
         '310': '苏州工厂',
+        '330': '苏州二厂',
         '410': '槟城工厂'
     };
 

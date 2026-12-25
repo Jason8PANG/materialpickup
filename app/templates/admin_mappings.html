@@ -14,8 +14,9 @@
             <div class="col-auto">
                 <select class="form-select form-select-sm" id="filterSite" onchange="loadMappings()">
                     <option value="" data-i18n="admin.col_site">全部站点</option>
-                    <option value="310">苏州工厂 (310)</option>
-                    <option value="410">槟城工厂 (410)</option>
+                    {% for s_code, s_name in site_config.items() %}
+                    <option value="{{ s_code }}">{{ s_name }} ({{ s_code }})</option>
+                    {% endfor %}
                 </select>
             </div>
             <div class="col-auto">
@@ -85,22 +86,21 @@
                     <label class="form-label">所属站点 <span class="text-danger" id="siteRequired">*</span></label>
                     <select class="form-select" id="fSiteref" onchange="onDefaultSiteChange()">
                         <option value="" data-i18n="admin.col_site">请选择站点</option>
-                        <option value="310">苏州工厂 (310)</option>
-                        <option value="410">槟城工厂 (410)</option>
+                        {% for s_code, s_name in site_config.items() %}
+                        <option value="{{ s_code }}">{{ s_name }} ({{ s_code }})</option>
+                        {% endfor %}
                     </select>
                     <small class="text-muted" id="siteAdminHint" data-i18n="admin.col_site">管理员可选"跨站"（不选择站点）</small>
                 </div>
                 <div class="mb-3" id="siteAccessGroup">
                     <label class="form-label">可访问站点（多选）</label>
-                    <div id="siteAccessBox" class="d-flex gap-3">
+                    <div id="siteAccessBox" class="d-flex gap-3 flex-wrap">
+                        {% for s_code, s_name in site_config.items() %}
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" id="siteAccess310" value="310">
-                            <label class="form-check-label" for="siteAccess310">苏州工厂 (310)</label>
+                            <input class="form-check-input" type="checkbox" id="siteAccess{{ s_code }}" value="{{ s_code }}">
+                            <label class="form-check-label" for="siteAccess{{ s_code }}">{{ s_name }} ({{ s_code }})</label>
                         </div>
-                        <div class="form-check">
-                            <input class="form-check-input" type="checkbox" id="siteAccess410" value="410">
-                            <label class="form-check-label" for="siteAccess410">槟城工厂 (410)</label>
-                        </div>
+                        {% endfor %}
                     </div>
                     <small class="text-muted" id="siteAccessHint">留空 = 仅可访问所属站点；所属站点会自动包含在可访问列表内</small>
                     <small class="text-muted d-none" id="siteAccessAdminHint">管理员自动拥有全站访问权限，无需配置</small>
